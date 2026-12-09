@@ -15,7 +15,8 @@ juce::Colour colour(int id);
 struct Mapping {
     stage::DepthWeights weights;
     float depthRange = 1.3f, depthCurve = 0.85f, width = 1.0f, height = 1.0f;
-    float minHeight = 5, maxHeight = 58, perspective = .34f, angle = .55f;
+    float minHeight = 5, maxHeight = 58, perspective = .34f;
+    float elevation = 35.0f, shadowStrength = .80f;
     float opacityFloor = .16f, dynamicRange = 42, opacityCurve = 1.0f;
     bool peakCentre{};
     bool operator==(const Mapping&) const = default;

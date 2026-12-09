@@ -37,7 +37,15 @@ public:
 };
 class Controls final : public Component {
 public:
-    Controls(Mapping& m,stage::Config& c,std::function<void()> apply) : mapping(m),cfg(c),reanalyse(std::move(apply)) {
+    Controls(Mapping& m,stage::Config& c,stage::SceneSettings& scene,Slider& sensitivityDial,std::function<void()> apply)
+        : mapping(m),cfg(c),sensitivity(sensitivityDial),reanalyse(std::move(apply)) {
+        section("Object stability");
+        slider("Hold time (s)",scene.holdSeconds,.25,2,.05);
+        slider("Motion smoothing (s)",scene.motionSeconds,.04,.70,.01);
+        section("Stage view");
+        slider("Camera elevation (deg)",m.elevation,8,65,1);
+        slider("Floor shadow strength",m.shadowStrength,0,1);
+        slider("Perspective",m.perspective,.05f,.65f);
         section("Depth cues");
         slider("Reflected energy",m.weights.reflection,0,2);
         slider("Delayed energy",m.weights.delay,0,2);
@@ -51,8 +59,7 @@ public:
         slider("Bandwidth scale",m.height,.1f,3);
         slider("Minimum height",m.minHeight,2,16,1);
         slider("Maximum height",m.maxHeight,16,100,1);
-        slider("Perspective",m.perspective,.05f,.65f);
-        slider("Viewing angle",m.angle,.1f,1.5f);
+
         choice("Frequency centre",{"Weighted centre","Dominant bin"},1,[this](int id){mapping.peakCentre=id==2;});
         section("Loudness and opacity");
         slider("Opacity floor",m.opacityFloor,.01f,.8f);
@@ -69,6 +76,7 @@ public:
     }
     var preset() const {
         auto* obj=new DynamicObject;
+        obj->setProperty("Sensitivity",sensitivity.getValue());
         for (auto& v : sliders) obj->setProperty(v->getComponentID(),v->getValue());
         for (auto& v : choices) obj->setProperty(v->getComponentID(),v->getSelectedId());
         return var(obj);
@@ -77,6 +85,21 @@ public:
         auto* obj=data.getDynamicObject();
         if (!obj) return false;
         bool any=false;
+        if (obj->hasProperty("Sensitivity")) {
+            auto value=obj->getProperty("Sensitivity");
+            if ((value.isInt() || value.isInt64() || value.isDouble()) && std::isfinite(double(value))) {
+                sensitivity.setValue(double(value),sendNotificationSync); any=true;
+            }
+        }
+        // Earlier presets expressed floor rise as a multiplier instead of degrees.
+        if (!obj->hasProperty("Cameraelevationdeg") && obj->hasProperty("Viewingangle")) {
+            const double legacy=double(obj->getProperty("Viewingangle"));
+            if (std::isfinite(legacy)) {
+                for (auto& v : sliders) if (v->getComponentID()=="Cameraelevationdeg")
+                    v->setValue(radiansToDegrees(std::atan(.4*legacy/.85)),sendNotificationSync);
+                any=true;
+            }
+        }
         for (auto& v : sliders) if (obj->hasProperty(v->getComponentID())) {
             auto value=obj->getProperty(v->getComponentID());
             if (!(value.isDouble() || value.isInt() || value.isInt64()) || !std::isfinite(double(value))) continue;
@@ -123,7 +146,7 @@ private:
         v->setBounds(5,top,250,26); top+=34; addAndMakeVisible(*v); choices.push_back(std::move(v));
     }
     const std::array<int,5> budgets{0,100,200,500,1000};
-    Mapping& mapping; stage::Config& cfg;
+    Mapping& mapping; stage::Config& cfg; Slider& sensitivity;
     std::function<void()> reanalyse;
     int top=2;
     std::vector<std::unique_ptr<Slider>> sliders;
@@ -133,7 +156,7 @@ private:
 
 class MainView final : public Component,private Timer,public FileDragAndDropTarget {
 public:
-    explicit MainView(const File& initial) : controls(stage.mapping,config,[this]{
+    explicit MainView(const File& initial) : controls(stage.mapping,config,sceneSettings,sensitivity,[this]{
             if (!loadingPreset) player.configure(config);
         }) {
         setLookAndFeel(&theme); setWantsKeyboardFocus(true);
@@ -157,6 +180,17 @@ public:
         timeline.onValueChange=[this]{if (!dragging) player.seek(player.duration()*timeline.getValue());};
         play.setColour(TextButton::buttonColourId,ink::mint);
         play.setColour(TextButton::textColourOffId,ink::background);
+        addAndMakeVisible(sensitivity);
+        sensitivity.setName("Sensitivity");
+        sensitivity.setTitle("Sensitivity");
+        sensitivity.setTooltip("Higher sensitivity admits quieter parts and allows more bars.");
+        sensitivity.setSliderStyle(Slider::LinearHorizontal);
+        sensitivity.setTextBoxStyle(Slider::NoTextBox,false,0,0);
+        sensitivity.setRange(0,100,1);
+        sensitivity.setTextValueSuffix("%");
+        sensitivity.setPopupDisplayEnabled(true,true,this);
+        sensitivity.setValue(sceneSettings.sensitivity,dontSendNotification);
+        sensitivity.onValueChange=[this]{sceneSettings.sensitivity=float(sensitivity.getValue());};
         defaults=controls.preset();
         updateTab(); setSize(1120,710);
         if (initial.existsAsFile()) { if (auto error=player.open(initial); error.isNotEmpty()) showError(error); }
@@ -178,7 +212,11 @@ public:
         head.removeFromRight(8); reference.setBounds(head.removeFromRight(115).withSizeKeepingCentre(115,34));
         r.removeFromBottom(37); transport=r.removeFromBottom(84); r.removeFromBottom(12);
         sidebar=r.removeFromRight(std::clamp(int(.28f*getWidth()),252,320)); r.removeFromRight(12);
-        view=r; stage.setBounds(view.withTrimmedTop(41)); auto side=sidebar.reduced(14);
+        view=r;
+        auto header=view.withHeight(39);
+        header.removeFromRight(89);
+        sensitivity.setBounds(header.removeFromRight(std::min(155,view.getWidth()/4)).reduced(2,4));
+        stage.setBounds(view.withTrimmedTop(41)); auto side=sidebar.reduced(14);
         auto row=side.removeFromTop(29); tab.setBounds(row.removeFromRight(82)); side.removeFromTop(13);
         selector.setBounds(side.removeFromTop(29));
         auto full=sidebar.reduced(12).withTrimmedTop(45);
@@ -203,7 +241,9 @@ public:
         ink::text(g,"Soundstage",{66,13,185,45},29,ink::paper,Justification::centredLeft,true);
         g.setColour(ink::line); g.drawHorizontalLine(69,22,float(getWidth()-22));
         ink::text(g,"Spatial view",view.toFloat().withHeight(39),17,ink::paper,Justification::centredLeft,true);
-        ink::text(g,String(stage.frame.objects.size())+" objects",view.toFloat().withHeight(39),13,ink::muted,
+        auto dial=sensitivity.getBounds().toFloat();
+        ink::text(g,"Sensitivity",{dial.getX()-77,dial.getY(),75,dial.getHeight()},13,ink::muted);
+        ink::text(g,String(stage.frame.objects.size())+" / "+String(sceneSettings.objectLimit())+" bars",view.toFloat().withHeight(39),13,ink::muted,
                   Justification::centredRight);
         drawPanel(g,sidebar); drawPanel(g,transport);
         auto inside=sidebar.toFloat().reduced(14);
@@ -272,7 +312,7 @@ private:
         const auto previousSample=stage.frame.sample;
         const auto previousCount=stage.frame.objects.size();
         const int previousSelection=stage.selection;
-        player.pollDevice(); stage.frame=player.scene();
+        player.pollDevice(); stage.frame=player.scene(sceneSettings);
         if (!selected() && !stage.frame.objects.empty()) {
             auto best=std::max_element(stage.frame.objects.begin(),stage.frame.objects.end(),
                 [](const auto& a,const auto& b){return a.relativeDb<b.relativeDb;});
@@ -295,13 +335,13 @@ private:
         const auto playing=player.playing();
         const auto timeTick=int(player.position()*10);
         const bool geometryChanged=previousSample!=stage.frame.sample || previousCount!=stage.frame.objects.size()
-            || previousSelection!=stage.selection || lastMapping!=stage.mapping;
+            || previousSelection!=stage.selection || lastMapping!=stage.mapping || lastSceneSettings!=sceneSettings;
         const bool statusChanged=playing!=lastPlaying || timeTick!=lastTimeTick || player.title()!=lastTitle
             || player.deviceError()!=lastDeviceError || config.lookaheadMs!=lastLookahead || config.fftSize!=lastFft;
         if (statusChanged || (geometryChanged && !playing)) repaint();
         else if (geometryChanged) stage.repaint();
         if (playing!=lastPlaying) startTimerHz(playing ? 60 : 15);
-        lastPlaying=playing; lastTimeTick=timeTick; lastMapping=stage.mapping;
+        lastPlaying=playing; lastTimeTick=timeTick; lastMapping=stage.mapping; lastSceneSettings=sceneSettings;
         lastTitle=player.title(); lastDeviceError=player.deviceError();
         lastLookahead=config.lookaheadMs; lastFft=config.fftSize;
     }
@@ -334,6 +374,8 @@ private:
     Playback player;
     Stage stage;
     stage::Config config;
+    stage::SceneSettings sceneSettings, lastSceneSettings;
+    Slider sensitivity;
     Controls controls; Viewport viewport;
     TextButton open{"Open file..."},play{"Play"},restart{"Restart"},tab{"Controls"},save{"Save..."},recall{"Load..."},reset{"Reset"},
                reference{"Reference mix"};
@@ -362,7 +404,7 @@ public:
 class App final : public JUCEApplication {
 public:
     const String getApplicationName() override {return "Soundstage";}
-    const String getApplicationVersion() override {return "0.1.0";}
+    const String getApplicationVersion() override {return "0.2.0";}
     void initialise(const String&) override {
         auto args=getCommandLineParameterArray();
         window=std::make_unique<Window>(args.isEmpty()?File{}:File::getCurrentWorkingDirectory().getChildFile(args[0]));

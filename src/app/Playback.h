@@ -1,5 +1,5 @@
 #pragma once
-#include "../core/Analysis.h"
+#include "../core/DisplayScene.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <atomic>
@@ -26,7 +26,7 @@ public:
     const juce::String& title() const { return name; }
     bool isReference() const { return demo; }
     const juce::String& deviceError() const { return deviceMessage; }
-    stage::Frame scene();
+    stage::Frame scene(const stage::SceneSettings&);
     double analysisMs() const { return costMs.load(); }
     int underruns() const { return shortReads.load(); }
     int outputLatencyMs() const;
@@ -61,7 +61,15 @@ private:
     std::atomic<int> latency{}, block{}, shortReads{};
     std::mutex frameMutex;
     std::deque<stage::Frame> frames;
+    // Owned by the message thread. Replay recent measurements when a listener
+    // changes a display control, including while paused.
+    std::deque<stage::Frame> recent;
+    stage::DisplayScene displayScene;
+    stage::SceneSettings sceneSettings;
     stage::Frame displayed;
+    juce::int64 viewStart{};
+    bool sceneResetPending{};
+    static constexpr double historySeconds = 3.0;
     // The owner joins before rebasing the file clock or releasing the readers.
     struct Worker {
         template<class Task> void start(Task task) {

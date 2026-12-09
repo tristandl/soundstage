@@ -2,6 +2,7 @@
 #include <BinaryData.h>
 #include <chrono>
 #include <cmath>
+#include <utility>
 
 using namespace std::chrono_literals;
 Playback::Playback() {
@@ -136,7 +137,11 @@ void Playback::configure(stage::Config c) {
 }
 void Playback::startAnalysis(double seconds) {
     analysisWorker.stop();
-    { std::lock_guard lock(frameMutex); frames.clear(); displayed = {}; }
+    { std::lock_guard lock(frameMutex); frames.clear(); sceneResetPending = false; }
+    displayed = {};
+    recent.clear();
+    displayScene = stage::DisplayScene(sceneSettings);
+    viewStart = std::llround(seconds*fileRate);
     costMs = 0;
     auto reader = createReader();
     if (!reader) return;
@@ -144,15 +149,25 @@ void Playback::startAnalysis(double seconds) {
         auto target = std::llround(seconds*fileRate);
         stage::Analyser initial(fileRate,cfg);
         int hop = initial.hop();
-        int historyHops = int(std::ceil(0.50*fileRate/hop));
-        juce::int64 cursor = target - (historyHops+1)*hop;
+        const auto historyHops = juce::int64(std::ceil((historySeconds+.5)*fileRate/hop));
+        auto warmupStart = [&](juce::int64 end) {
+            return end - std::min(historyHops+1,end/hop+1)*hop;
+        };
+        juce::int64 cursor = warmupStart(target);
         auto engine = std::make_unique<stage::Analyser>(fileRate,cfg,cursor);
         juce::AudioBuffer<float> buf(2,hop);
         while (!cancelled.load()) {
             juce::int64 clock = std::llround(audiblePosition()*fileRate);
             if (cursor < clock - fileRate && cursor > target) {
                 // Overloaded worker. Discard stale analysis, preserve uninterrupted audio.
-                cursor = clock - historyHops*hop;
+                target = clock;
+                cursor = warmupStart(target);
+                {
+                    std::lock_guard lock(frameMutex);
+                    frames.clear();
+                    viewStart = target;
+                    sceneResetPending = true;
+                }
                 engine = std::make_unique<stage::Analyser>(fileRate,cfg,cursor);
             }
             auto latest = std::min<double>(fileLength + hop, clock + 0.12*fileRate)
@@ -166,21 +181,44 @@ void Playback::startAnalysis(double seconds) {
             if (count) reader->read(&buf,offset,count,first,true,true);
             auto f = engine->push(buf.getReadPointer(0),buf.getReadPointer(1));
             cursor += hop;
-            if (f && f->sample >= target && f->sample <= fileLength) {
+            if (f && f->sample >= 0 && f->sample <= fileLength) {
                 std::lock_guard lock(frameMutex);
                 frames.push_back(std::move(*f));
-                while (frames.size()>64) frames.pop_front();
+                while (frames.back().sample-frames.front().sample > (historySeconds+1)*fileRate) frames.pop_front();
             }
             double elapsed = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             costMs = 0.9*costMs.load() + 0.1*elapsed;
         }
     });
 }
-stage::Frame Playback::scene() {
+stage::Frame Playback::scene(const stage::SceneSettings& settings) {
     auto now = std::llround(audiblePosition()*fileRate);
-    std::lock_guard lock(frameMutex);
-    while (!frames.empty() && frames.front().sample <= now) {
-        displayed = std::move(frames.front()); frames.pop_front();
+    std::deque<stage::Frame> ready;
+    juce::int64 firstVisible;
+    bool reset;
+    {
+        std::lock_guard lock(frameMutex);
+        firstVisible = viewStart;
+        reset = std::exchange(sceneResetPending,false);
+        while (!frames.empty() && frames.front().sample <= now) {
+            ready.push_back(std::move(frames.front()));
+            frames.pop_front();
+        }
     }
-    return displayed;
+    if (reset) {
+        recent.clear();
+        displayed = {};
+    }
+    if (reset || settings != sceneSettings) {
+        sceneSettings = settings;
+        displayScene = stage::DisplayScene(settings);
+        for (const auto& frame : recent) displayed = displayScene.advance(frame,fileRate);
+    }
+    for (auto& frame : ready) {
+        displayed = displayScene.advance(frame,fileRate);
+        recent.push_back(std::move(frame));
+    }
+    while (!recent.empty() && recent.back().sample-recent.front().sample > historySeconds*fileRate)
+        recent.pop_front();
+    return displayed.sample >= firstVisible ? displayed : stage::Frame{};
 }
