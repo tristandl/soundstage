@@ -1,4 +1,5 @@
 #include "Playback.h"
+#include "PercussionView.h"
 #include "Stage.h"
 #include <algorithm>
 #include <array>
@@ -39,6 +40,9 @@ class Controls final : public Component {
 public:
     Controls(Mapping& m,stage::Config& c,stage::SceneSettings& scene,Slider& sensitivityDial,float& trimMs,std::function<void()> apply)
         : mapping(m),cfg(c),sensitivity(sensitivityDial),reanalyse(std::move(apply)) {
+        section("Object stability");
+        slider("Hold time (s)",scene.holdSeconds,.25,4,.05);
+        slider("Motion smoothing (s)",scene.motionSeconds,.04,1.5,.01);
         section("Stage view");
         choice("Depth view",{"Frequency plane","Perspective stage"},1,[this](int id) {
             mapping.perspectiveView=id==2;
@@ -58,9 +62,6 @@ public:
         slider("Opacity floor",m.opacityFloor,.01f,.8f);
         slider("Dynamic range (dB)",m.dynamicRange,12,80,1);
         slider("Opacity curve",m.opacityCurve,.25f,3);
-        section("Object stability");
-        slider("Hold time (s)",scene.holdSeconds,.25,2,.05);
-        slider("Motion smoothing (s)",scene.motionSeconds,.04,.70,.01);
         section("Perspective camera");
         slider("Camera elevation (deg)",m.elevation,8,65,1);
         slider("Floor shadow strength",m.shadowStrength,0,1);
@@ -91,8 +92,8 @@ public:
                [this](int id){cfg.fftSize=1<<(id+9); reanalyse();});
         slider("Energy percentiles",c.coverage,.5f,.98f,.02f,true);
         slider("Grouping scale",c.grouping,.5f,2,.05f,true);
+        setSize(265,1);
         refreshControls();
-        setSize(265,top+8);
     }
     var preset() const {
         auto* obj=new DynamicObject;
@@ -140,29 +141,44 @@ public:
         return any;
     }
     void paint(Graphics& g) override {
-        for (auto& [name,y] : sections)
-            ink::text(g,name,{5,float(y),float(getWidth()-10),26},15,ink::mint,Justification::centredLeft,true);
-        for (auto& [name,y] : labels)
-            ink::text(g,name,{5,float(y),float(getWidth()-10),18},13,ink::paper);
+        for (const auto& row : rows) {
+            if (row.y<0) continue;
+            if (row.input) ink::text(g,row.name,{5,float(row.y),float(getWidth()-10),18},13,ink::paper);
+            else ink::text(g,row.name,{5,float(row.y),float(getWidth()-10),26},15,ink::mint,Justification::centredLeft,true);
+        }
     }
     void resized() override {
         for (auto* child : getChildren()) child->setSize(getWidth()-10,child->getHeight());
     }
 private:
-    void refreshControls() {
-        for (auto& v : choices)
-            if (v->getComponentID()=="Stereoenergylayer") v->setEnabled(!mapping.perspectiveView);
-        for (auto& v : sliders) {
-            const auto id=v->getComponentID();
-            if (id=="Bandwidthscale" || id=="Minimumheight" || id=="Maximumheight") v->setEnabled(mapping.customHeight);
-            if (id=="Cameraelevationdeg" || id=="Floorshadowstrength" || id=="Perspective") v->setEnabled(mapping.perspectiveView);
-            if (id=="ReferenceleveldBFS") v->setEnabled(mapping.fixedReference);
-        }
+    struct Row { String name; Component* input{}; int y=-1; };
+    bool relevant(const Row& row) const {
+        if (!row.input) return row.name!="Perspective camera" || mapping.perspectiveView;
+        const auto id=row.input->getComponentID();
+        if (id=="Bandwidthscale" || id=="Minimumheight" || id=="Maximumheight") return mapping.customHeight;
+        if (id=="Cameraelevationdeg" || id=="Floorshadowstrength" || id=="Perspective") return mapping.perspectiveView;
+        if (id=="Stereoenergylayer") return !mapping.perspectiveView;
+        if (id=="ReferenceleveldBFS") return mapping.fixedReference;
+        return true;
     }
-    void section(String s) { sections.emplace_back(s,top); top+=31; }
-    void label(String s) { labels.emplace_back(s,top); top+=17; }
+    void refreshControls() {
+        int top=2;
+        for (auto& row : rows) {
+            const bool visible=relevant(row);
+            if (row.input) row.input->setVisible(visible);
+            row.y=visible ? top : -1;
+            if (!visible) continue;
+            if (row.input) {
+                row.input->setTopLeftPosition(5,top+17);
+                top+=17+row.input->getHeight()+8;
+            } else top+=31;
+        }
+        setSize(getWidth(),top+8);
+        repaint();
+    }
+    void section(String s) { rows.push_back({s}); }
     void slider(String s,float& value,double lo,double hi,double interval=.01,bool dsp=false) {
-        label(s); auto v=std::make_unique<Slider>();
+        auto v=std::make_unique<Slider>();
         v->setName(s); v->setComponentID(s.retainCharacters("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"));
         v->setScrollWheelEnabled(false); v->setSliderStyle(Slider::LinearHorizontal); v->setTextBoxStyle(Slider::TextBoxRight,false,44,19);
         v->setRange(lo,hi,interval); v->setValue(value,dontSendNotification);
@@ -172,49 +188,61 @@ private:
             if (dsp && !ptr->isMouseButtonDown(true)) reanalyse();
         };
         if (dsp) v->onDragEnd=reanalyse;
-        v->setBounds(5,top,250,23); top+=31; addAndMakeVisible(*v); sliders.push_back(std::move(v));
+        v->setSize(250,23); rows.push_back({s,v.get()}); addAndMakeVisible(*v); sliders.push_back(std::move(v));
     }
     void choice(String name,const StringArray& options,int id,std::function<void(int)> change) {
-        label(name); auto v=std::make_unique<ComboBox>(); auto* ptr=v.get();
+        auto v=std::make_unique<ComboBox>(); auto* ptr=v.get();
         v->setName(name); v->setComponentID(name.removeCharacters(" "));
         v->setScrollWheelEnabled(false); v->addItemList(options,1); v->setSelectedId(id,dontSendNotification);
         v->onChange=[ptr,change]{change(ptr->getSelectedId());};
-        v->setBounds(5,top,250,26); top+=34; addAndMakeVisible(*v); choices.push_back(std::move(v));
+        v->setSize(250,26); rows.push_back({name,v.get()}); addAndMakeVisible(*v); choices.push_back(std::move(v));
     }
     const std::array<int,5> budgets{0,100,200,500,1000};
     Mapping& mapping; stage::Config& cfg; Slider& sensitivity;
     std::function<void()> reanalyse;
-    int top=2;
     std::vector<std::unique_ptr<Slider>> sliders;
     std::vector<std::unique_ptr<ComboBox>> choices;
-    std::vector<std::pair<String,int>> sections,labels;
+    std::vector<Row> rows;
 };
 
 class MainView final : public Component,private Timer,public FileDragAndDropTarget {
 public:
     explicit MainView(const File& initial) : controls(stage.mapping,config,sceneSettings,sensitivity,trimMs,[this]{
-            if (!loadingPreset) player.configure(config);
+            if (!loadingPreset && player.configure(config)) clearSelection();
         }) {
         setLookAndFeel(&theme); setWantsKeyboardFocus(true);
         for (auto* b : std::array<TextButton*,8>{&open,&play,&restart,&tab,&save,&recall,&reset,&reference})
             addAndMakeVisible(*b);
+        addAndMakeVisible(percussionButton); addChildComponent(percussion);
+        percussionButton.onClick=[this] {
+            const bool show=!percussion.isVisible();
+            percussion.setVisible(show);
+            percussionButton.setButtonText(show?"Hide percussion":"Find percussion");
+            if (!show) percussion.fullMix();
+            resized(); repaint();
+        };
         addAndMakeVisible(stage); addAndMakeVisible(timeline); addAndMakeVisible(selector);
         addAndMakeVisible(viewport); viewport.setViewedComponent(&controls,false);
+        viewport.setScrollOnDragMode(Viewport::ScrollOnDragMode::never);
         viewport.setScrollBarsShown(true,false); viewport.setScrollBarThickness(6);
-        open.onClick=[this]{choose(false,false);}; reference.onClick=[this]{player.reference(); currentId=0;};
-        play.onClick=[this]{player.toggle();}; restart.onClick=[this]{player.seek(0);};
+        open.onClick=[this]{choose(false,false);}; reference.onClick=[this]{player.reference(); percussion.fullMix(); clearSelection();};
+        play.onClick=[this]{player.toggle();}; restart.onClick=[this]{clearSelection(); player.seek(0);};
         tab.onClick=[this]{settings=!settings; updateTab(); resized(); repaint();};
         save.onClick=[this]{choose(true,true);}; recall.onClick=[this]{choose(true,false);};
         reset.onClick=[this]{applyPreset(defaults);};
-        selector.onChange=[this]{currentId=selector.getSelectedId();};
+        selector.onChange=[this]{
+            const int id=selector.getSelectedId();
+            if (id==autoSelect) clearSelection();
+            else if (id>0) { currentId=id; manualSelection=true; }
+        };
         selector.setName("Inspect object");
-        stage.onSelect=[this](int id){currentId=id;};
+        stage.onSelect=[this](int id){currentId=id; manualSelection=true; repaint();};
         timeline.setScrollWheelEnabled(false);
         timeline.setSliderStyle(Slider::LinearHorizontal); timeline.setTextBoxStyle(Slider::NoTextBox,false,0,0);
         timeline.setName("Playback position"); timeline.setRange(0,1,0);
         timeline.onDragStart=[this]{dragging=true;};
-        timeline.onDragEnd=[this]{dragging=false; player.seek(player.duration()*timeline.getValue());};
-        timeline.onValueChange=[this]{if (!dragging) player.seek(player.duration()*timeline.getValue());};
+        timeline.onDragEnd=[this]{dragging=false; clearSelection(); player.seek(player.duration()*timeline.getValue());};
+        timeline.onValueChange=[this]{if (!dragging) {clearSelection(); player.seek(player.duration()*timeline.getValue());}};
         play.setColour(TextButton::buttonColourId,ink::mint);
         play.setColour(TextButton::textColourOffId,ink::background);
         addAndMakeVisible(sensitivity);
@@ -238,7 +266,7 @@ public:
     ~MainView() override { stopTimer(); setLookAndFeel(nullptr); }
     bool keyPressed(const KeyPress& key) override {
         if (key.getKeyCode()==KeyPress::spaceKey) {player.toggle(); return true;}
-        if (key.getKeyCode()==KeyPress::homeKey) {player.seek(0); return true;}
+        if (key.getKeyCode()==KeyPress::homeKey) {clearSelection(); player.seek(0); return true;}
         if (key.getModifiers().isCommandDown() && key.getTextCharacter()=='o') {choose(false,false); return true;}
         return false;
     }
@@ -248,13 +276,19 @@ public:
         auto r=getLocalBounds().reduced(22,0); auto head=r.removeFromTop(72);
         open.setBounds(head.removeFromRight(92).withSizeKeepingCentre(92,34));
         head.removeFromRight(8); reference.setBounds(head.removeFromRight(115).withSizeKeepingCentre(115,34));
+        head.removeFromRight(8); percussionButton.setBounds(head.removeFromRight(128).withSizeKeepingCentre(128,34));
         r.removeFromBottom(37); transport=r.removeFromBottom(84); r.removeFromBottom(12);
         sidebar=r.removeFromRight(std::clamp(int(.28f*getWidth()),252,320)); r.removeFromRight(12);
         view=r;
         auto header=view.withHeight(39);
         header.removeFromRight(89);
         sensitivity.setBounds(header.removeFromRight(std::min(155,view.getWidth()/4)).reduced(2,4));
-        stage.setBounds(view.withTrimmedTop(41)); auto side=sidebar.reduced(14);
+        auto plot=view.withTrimmedTop(41);
+        if (percussion.isVisible()) {
+            percussion.setBounds(plot.removeFromBottom(std::clamp(int(plot.getHeight()*.42f),150,210)));
+            plot.removeFromBottom(6);
+        }
+        stage.setBounds(plot); auto side=sidebar.reduced(14);
         auto row=side.removeFromTop(29); tab.setBounds(row.removeFromRight(82)); side.removeFromTop(13);
         selector.setBounds(side.removeFromTop(29));
         auto full=sidebar.reduced(12).withTrimmedTop(45);
@@ -318,7 +352,7 @@ private:
             return;
         }
         auto* o=selected();
-        if (!o) {ink::text(g,"No object at this position",area.removeFromTop(30),14,ink::muted); return;}
+        if (!o) {ink::text(g,manualSelection?"Selected part is out of view":"No object at this position",area.removeFromTop(30),14,ink::muted); return;}
         auto headline=area.removeFromTop(40);
         g.setColour(ink::colour(o->id)); g.fillRoundedRectangle(headline.getX(),headline.getCentreY()-4,22,8,3);
         ink::text(g,ink::frequency(o->centreHz),headline.withTrimmedLeft(33),23,ink::paper,Justification::centredLeft,true);
@@ -334,7 +368,7 @@ private:
         auto pan=[](float x){return String(int(std::round(std::abs(x)*100)))+(std::abs(x)<.005?" C":x<0?" L":" R");};
         row("Stereo balance",pan(o->pan));
         row("Stereo bounds",pan(o->left)+"  /  "+pan(o->right));
-        row("Middle "+String(roundToInt(config.coverage*100))+"% energy",ink::frequency(o->lowHz)+" - "+ink::frequency(o->highHz));
+        row("Smoothed "+String(roundToInt(config.coverage*100))+"% band",ink::frequency(o->lowHz)+" - "+ink::frequency(o->highHz));
         row("RMS level",o->rmsDbfs<=-120 ? String::fromUTF8("−∞") : String(o->rmsDbfs,1)+" dBFS");
         row("Relative to loudest",o->belowLoudestDb<=-120 ? String::fromUTF8("—") : String(o->belowLoudestDb,1)+" dB");
         row("Tracking",o->releasing?"Held":o->trebleSide?"Treble region":"Active");
@@ -358,18 +392,26 @@ private:
         const auto previousCount=stage.frame.objects.size();
         const int previousSelection=stage.selection;
         player.pollDevice(); stage.sensitivity=sceneSettings.sensitivity; stage.frame=player.scene(sceneSettings,trimMs);
-        if (!selected() && !stage.frame.objects.empty()) {
+        if (percussion.isVisible()) percussion.update(stage.frame.sample);
+        if (!manualSelection && !selected() && !stage.frame.objects.empty()) {
             auto best=std::max_element(stage.frame.objects.begin(),stage.frame.objects.end(),
                 [](const auto& a,const auto& b){return a.relativeDb<b.relativeDb;});
             currentId=best->id;
         }
+        bool wasPinned=stage.pinned.has_value();
+        if (manualSelection) {
+            if (const auto* part=selected()) stage.pinned=*part;
+        } else stage.pinned.reset();
         stage.selection=currentId; selector.setEnabled(!energyOnly());
         if (!selector.isPopupActive()) {
             std::vector<int> ids;
             for (auto& o : stage.frame.objects) ids.push_back(o.id);
-            if (ids!=listed) {
+            if (manualSelection && !selected()) ids.push_back(currentId);
+            if (ids!=listed || selector.getNumItems()==0 || selectionMissing!=(manualSelection && !selected())) {
+                selectionMissing=manualSelection && !selected();
                 listed=ids; selector.clear(dontSendNotification);
-                for (int id : ids) selector.addItem("Object "+String(id),id);
+                selector.addItem("Auto-select",autoSelect);
+                for (int id : ids) selector.addItem("Part "+String(id)+(selectionMissing && id==currentId?" (out of view)":""),id);
             }
             selector.setSelectedId(currentId,dontSendNotification);
         }
@@ -380,7 +422,7 @@ private:
         const auto playing=player.playing();
         const auto timeTick=int(player.position()*10);
         const bool geometryChanged=previousSample!=stage.frame.sample || previousCount!=stage.frame.objects.size()
-            || previousSelection!=stage.selection || lastMapping!=stage.mapping || lastSceneSettings!=sceneSettings;
+            || wasPinned!=stage.pinned.has_value() || previousSelection!=stage.selection || lastMapping!=stage.mapping || lastSceneSettings!=sceneSettings;
         const bool statusChanged=playing!=lastPlaying || timeTick!=lastTimeTick || player.title()!=lastTitle
             || player.deviceError()!=lastDeviceError || config.lookaheadMs!=lastLookahead || config.fftSize!=lastFft;
         if (statusChanged || (geometryChanged && !playing)) repaint();
@@ -392,14 +434,15 @@ private:
     }
     void applyPreset(const var& value) {
         loadingPreset=true; bool ok=controls.restore(value); loadingPreset=false;
-        if (ok) player.configure(config); else showError("The file contains no recognised settings.");
+        if (ok) { if (player.configure(config)) clearSelection(); } else showError("The file contains no recognised settings.");
     }
     void showError(String message) {
         AlertWindow::showMessageBoxAsync(MessageBoxIconType::WarningIcon,"Soundstage",message);
     }
+    void clearSelection() { stage.pinned.reset(); currentId=0; manualSelection=false; listed.clear(); }
     void loadAudio(const File& file) {
         auto error=player.open(file);
-        if (error.isNotEmpty()) showError(error); else currentId=0;
+        if (error.isNotEmpty()) showError(error); else { percussion.fullMix(); clearSelection(); }
     }
     void choose(bool preset,bool write) {
         chooser=std::make_unique<FileChooser>(write?"Save experimental preset":preset?"Open experimental preset":"Open stereo audio",
@@ -418,6 +461,8 @@ private:
     Theme theme;
     Playback player;
     Stage stage;
+    PercussionView percussion{player};
+    TextButton percussionButton{"Find percussion"};
     stage::Config config;
     stage::SceneSettings sceneSettings, lastSceneSettings;
     Slider sensitivity;
@@ -427,7 +472,8 @@ private:
                reference{"Reference mix"};
     Slider timeline; ComboBox selector;
     Rectangle<int> sidebar,view,transport;
-    bool dragging{},settings{},loadingPreset{};
+    static constexpr int autoSelect=std::numeric_limits<int>::max();
+    bool manualSelection{},selectionMissing{},dragging{},settings{},loadingPreset{};
     int currentId{},lagMs{},lastTimeTick{-1},lastLookahead{-1},lastFft{-1};
     bool lastPlaying{};
     Mapping lastMapping;
@@ -450,7 +496,7 @@ public:
 class App final : public JUCEApplication {
 public:
     const String getApplicationName() override {return "Soundstage";}
-    const String getApplicationVersion() override {return "0.3.0";}
+    const String getApplicationVersion() override {return "0.4.0";}
     void initialise(const String&) override {
         auto args=getCommandLineParameterArray();
         window=std::make_unique<Window>(args.isEmpty()?File{}:File::getCurrentWorkingDirectory().getChildFile(args[0]));

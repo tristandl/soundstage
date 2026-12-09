@@ -4,7 +4,7 @@
 namespace stage {
 struct SceneSettings {
     float sensitivity = 50.0f;   // percent
-    float holdSeconds = 1.0f;
+    float holdSeconds = 1.5f;
     float motionSeconds = 0.32f; // exponential time constant
     int objectLimit() const;
     float admissionDb() const;
@@ -26,6 +26,8 @@ private:
     };
     SceneSettings settings;
     std::vector<Track> tracks;
+    int nextDisplayId=1;
+    StereoEnergy energy{};
     std::optional<std::int64_t> previousSample;
 };
 }

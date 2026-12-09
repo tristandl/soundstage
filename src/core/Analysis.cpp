@@ -59,13 +59,20 @@ float depth(const Object& o, const DepthWeights& w) {
     return unit(distance);
 }
 float opacity(const Object& o, float floor, float rangeDb, float curve, std::optional<float> reference) {
-    const float level = reference ? o.rmsDbfs-*reference : o.belowLoudestDb;
+    const auto meter=o.displayMeter.value_or(MeterLevels{o.rmsDbfs,o.belowLoudestDb});
+    const float level=reference ? meter.absoluteDb-*reference : meter.relativeDb;
     float t = unit(1 + level / std::max(1.0f, rangeDb));
     return o.presence * (floor + (1 - floor) * std::pow(t, curve));
 }
 
 struct Analyser::Impl {
     Config cfg;
+    PercussionBank percussion;
+    // Measure rises in narrow treble bands so a quiet rhythmic change can
+    // register underneath a steady, louder sound elsewhere in the same ear.
+    using TrebleSpectrum=std::array<std::array<float,3>,18>;
+    TrebleSpectrum previousMagnitude{},averageMagnitude{};
+    LaneBands flux{};
     double rate;
     int n, step;
     std::int64_t time, energySample{};
@@ -81,7 +88,7 @@ struct Analyser::Impl {
     StereoEnergy stereoEnergy{};
     std::array<std::array<float,bands>,2> trebleMemory{};
     Impl(double r, Config c, std::int64_t start) :
-        cfg(c), rate(r), n(c.fftSize), step(std::clamp(int(std::round(r * 0.015)), 1, n / 2)),
+        cfg(c), percussion(r), rate(r), n(c.fftSize), step(std::clamp(int(std::round(r * 0.015)), 1, n / 2)),
         time(start), fft(int(std::log2(n))), wl(n), wr(n), window(n), inputL(n), inputR(n),
         specL(n), specR(n), cross(n/2), autoL(n/2), autoR(n/2) {
         for (int i = 0; i < n; ++i)
@@ -103,6 +110,7 @@ struct Analyser::Impl {
         fft.perform(inputR.data(), specR.data(), false);
         std::vector<Bin> bins;
         bins.reserve(n / 2);
+        TrebleSpectrum treble{};
         const float memory = std::exp(-step / float(rate * 0.10));
         for (int k = 1; k < n / 2; ++k) {
             float hz = float(k * rate / n);
@@ -110,6 +118,12 @@ struct Analyser::Impl {
             auto lbin = specL[k], rbin = specR[k];
             float a = std::norm(lbin), b = std::norm(rbin);
             auto ab = lbin * std::conj(rbin);
+            if (hz>=2000 && hz<16000) {
+                auto& cell=treble[std::clamp(int(6*std::log2(hz/2000)),0,17)];
+                const float scale=16.f/(3.f*n*n);
+                cell[0]+=scale*a; cell[1]+=scale*b;
+                cell[2]+=scale*.25f*std::norm(lbin-rbin);
+            }
             autoL[k] = memory * autoL[k] + (1-memory) * a;
             autoR[k] = memory * autoR[k] + (1-memory) * b;
             cross[k] = memory * cross[k] + (1-memory) * ab;
@@ -124,6 +138,20 @@ struct Analyser::Impl {
             float extent = (1 - std::abs(pan)) * std::max(std::sqrt(1 - coh), std::max(0.0f, 2*side - 1));
             const float lMean=std::sqrt(autoL[k]),rMean=std::sqrt(autoR[k]);
             bins.push_back({hz,energy,pan,extent,coh,side,pcmPower,(rMean-lMean)/(rMean+lMean)});
+        }
+        flux={};
+        for (int i=0;i<int(treble.size());++i) {
+            const float hz=2000*std::exp2((i+.5f)/6);
+            for (int ch=0;ch<3;++ch) {
+                const float mag=std::sqrt(treble[i][ch]);
+                const float rise=std::clamp((mag-previousMagnitude[i][ch])/std::max(.00010f,averageMagnitude[i][ch]),0.f,2.f);
+                previousMagnitude[i][ch]=mag;
+                averageMagnitude[i][ch]=std::lerp(mag,averageMagnitude[i][ch],memory);
+                for (size_t b=0;b<percussionBands.size();++b) {
+                    const auto range=percussionBands[b];
+                    if (hz>=range.low && hz<range.high) flux[b][ch]+=rise/(b==2 ? 6.f : 10.f);
+                }
+            }
         }
         return bins;
     }
@@ -356,8 +384,12 @@ struct Analyser::Impl {
         return frame;
     }
     std::optional<Frame> push(const float* l, const float* r) {
+        juce::ScopedNoDenormals noDenormals;
         time += step;
         future.push_back(track(group(analyseBins(l,r))));
+        auto& point=future.back().percussion;
+        point=percussion.measure(l,r,step,time);
+        point.fluxSample=energySample; point.flux=flux;
         const auto futureHops = static_cast<std::int64_t>(rate * cfg.lookaheadMs / (1000 * step));
         if (time-future.front().sample < futureHops * step) return {};
         Frame out = std::move(future.front());

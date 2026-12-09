@@ -25,7 +25,8 @@ Object smooth(const Object& old, const Object& measured, float a) {
     o.pan = std::lerp(old.pan,o.pan,a);
     o.centreHz = blendHz(old.centreHz,o.centreHz,a);
     o.peakHz = blendHz(old.peakHz,o.peakHz,a);
-    // Percentiles and RMS describe the current sound, even when motion is slow.
+    o.lowHz=blendHz(old.lowHz,o.lowHz,a);
+    o.highHz=blendHz(old.highHz,o.highHz,a);
     // Smooth the proportion used by the depth mapping independently of level.
     float share = std::lerp(reflectionShare(old),reflectionShare(o),a);
     float total = o.directPower + o.reflectedPower;
@@ -44,10 +45,16 @@ Frame DisplayScene::advance(const Frame& input, double rate) {
         *this = DisplayScene(settings);
     const double now = input.sample/rate;
     const double dt = previousSample ? (input.sample-*previousSample)/rate : 0.0;
+    const bool firstFrame=!previousSample.has_value();
     previousSample = input.sample;
     const double hold = settings.holdSeconds;
     const float threshold = settings.admissionDb();
     const float motion = float(-std::expm1(-dt/settings.motionSeconds));
+    if (firstFrame) energy=input.energy;
+    else for (size_t i=0;i<energy.size();++i) energy[i]=std::lerp(energy[i],input.energy[i],motion);
+    const float attack=float(-std::expm1(-dt/.025));
+    const float release=float(-std::expm1(-dt/std::clamp(double(settings.motionSeconds),.10,.60)));
+    auto meterStep=[&](float old,float value) { return std::lerp(old,value,value>old ? attack : release); };
     const float level = float(-std::expm1(-dt/.16));
     std::erase_if(tracks,[&](const Track& t) {
         return now-t.lastSeen >= (t.displayId ? hold : .09);
@@ -63,7 +70,9 @@ Frame DisplayScene::advance(const Frame& input, double rate) {
         return std::min(0.f,o.relativeDb+boost);
     };
     auto observe = [&](Track& t, const Object& o) {
+        auto meter=t.shape.displayMeter;
         t.shape = smooth(t.shape,o,motion);
+        t.shape.displayMeter=meter;
         t.salience = std::lerp(t.salience,prominence(o),level);
         t.lastSeen = now;
         t.sourceId = o.id;
@@ -90,9 +99,9 @@ Frame DisplayScene::advance(const Frame& input, double rate) {
         float best = 1;
         for (auto& t : tracks) {
             if (!t.displayId || t.lastSeen == now || t.shape.trebleSide!=o->trebleSide) continue;
-            // The old DSP ID can still return during its own short release.
+            // A releasing DSP identity is already inaudible and can hand over its bar.
             if (std::any_of(input.objects.begin(),input.objects.end(),
-                            [&](const Object& raw){return raw.id==t.sourceId;})) continue;
+                            [&](const Object& raw){return raw.id==t.sourceId && !raw.releasing;})) continue;
             float cost = std::abs(std::log2(o->centreHz/t.shape.centreHz))/.50f
                        + std::abs(o->pan-t.shape.pan)/.28f;
             if (cost < best) { match = &t; best = cost; }
@@ -136,17 +145,32 @@ Frame DisplayScene::advance(const Frame& input, double rate) {
         } else {
             ++occupied;
         }
-        t->displayId = t->sourceId;
+        const bool idInUse=std::any_of(tracks.begin(),tracks.end(),[&](const Track& other) {
+            return other.displayId==t->sourceId;
+        });
+        t->displayId=idInUse ? nextDisplayId : t->sourceId;
+        nextDisplayId=std::max(nextDisplayId,t->displayId+1);
         t->admitted = now;
     }
 
-    Frame result{input.sample,{},input.energySample,input.energy};
+    Frame result{input.sample,{},input.energySample,energy,input.percussion};
+    for (auto& t : tracks) {
+        auto& o=t.shape;
+        if (!o.displayMeter) o.displayMeter=MeterLevels{o.rmsDbfs,o.belowLoudestDb};
+        else if (o.rmsDbfs>-120) {
+            auto& m=*o.displayMeter;
+            m={meterStep(m.absoluteDb,o.rmsDbfs),meterStep(m.relativeDb,o.belowLoudestDb)};
+        }
+    }
     for (const auto& t : tracks) {
         if (!t.displayId) continue;
         auto o = t.shape;
         o.id = t.displayId;
         o.releasing = t.lastSeen < now;
         float u = float(std::clamp((now-t.lastSeen)/hold,0.0,1.0));
+        // Keep the measured shape and representative level across missed hits.
+        // Fade during the final third of the hold.
+        u=std::max(0.f,3*u-2.f);
         o.presence = 1-u*u*(3-2*u);
         result.objects.push_back(o);
     }

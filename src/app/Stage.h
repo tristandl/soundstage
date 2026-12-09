@@ -29,6 +29,7 @@ public:
     stage::Frame frame;
     float sensitivity=50;
     int selection = 0;
+    std::optional<stage::Object> pinned;
     std::function<void(int)> onSelect;
     void paint(juce::Graphics&) override;
     void mouseDown(const juce::MouseEvent&) override;

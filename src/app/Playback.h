@@ -17,7 +17,7 @@ public:
     void reference();
     void toggle();
     void seek(double seconds);
-    void configure(stage::Config);
+    bool configure(stage::Config);
     void pollDevice();
     double position() const;
     double audiblePosition() const;
@@ -30,6 +30,9 @@ public:
     stage::Frame scene(const stage::SceneSettings&, double trimMs=0);
     bool hasDeviceTimestamp() const { return timestamped.load(); }
     double frameAgeMs() const { return sceneAge; }
+    void listenToBand(int band,int channel);
+    double monitorRate() const { return std::min(fileRate,streamRate); }
+    void percussionHistory(std::vector<stage::PercussionPoint>&,std::int64_t pictureSample) const;
     double analysisMs() const { return costMs.load(); }
     int underruns() const { return shortReads.load(); }
     int outputLatencyMs() const;
@@ -56,7 +59,14 @@ private:
     juce::int64 fileLength{}, streamLength{};
     stage::Config config;
     static constexpr int capacity = 16385;
-    juce::AudioBuffer<float> ring{2, capacity};
+    static constexpr int wetChannels=2*int(stage::percussionBands.size());
+    juce::AudioBuffer<float> ring{2+wetChannels, capacity};
+    // Zero is the original stereo mix. The other indices select one band and ear.
+    std::atomic<int> requestedMonitor{};
+    int activeMonitor{},rampLeft{};
+    static constexpr int monitorModes=1+3*int(stage::percussionBands.size());
+    std::array<float,monitorModes> monitorGains{1.f};
+    void renderOutput(float* const*,int outputs,int offset,int first,int count);
     juce::AbstractFifo fifo{capacity};
     std::atomic<bool> running{}, primed{}, deviceChanged{}, outputAvailable{};
     std::atomic<juce::int64> consumed{}, resumeSample{};
@@ -75,7 +85,7 @@ private:
     double sceneAge{};
     juce::int64 viewStart{};
     bool sceneResetPending{};
-    static constexpr double historySeconds = 3.0;
+    static constexpr double historySeconds = 5.5; // 4 s hold plus signed trim and analysis reserve
     // The owner joins before rebasing the file clock or releasing the readers.
     struct Worker {
         template<class Task> void start(Task task) {

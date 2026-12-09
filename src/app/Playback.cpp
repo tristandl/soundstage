@@ -34,6 +34,7 @@ juce::String Playback::load(Factory factory, juce::String title, bool isDemo) {
         || reader->sampleRate < 1000 || reader->sampleRate > 768000)
         return "Unsupported sample rate or empty audio file.";
     running = false;
+    requestedMonitor=0;
     stopWorkers();
     createReader = std::move(factory); fileRate = reader->sampleRate;
     fileLength = reader->lengthInSamples; name = std::move(title); demo = isDemo;
@@ -89,10 +90,14 @@ void Playback::startAudio(double seconds, bool resume) {
     streamLength = std::llround((fileLength-first)*streamRate/fileRate);
     outputEpoch = std::numeric_limits<double>::quiet_NaN();
     timestamped = false; resumeSample = 0;
+    activeMonitor=requestedMonitor.load(); rampLeft=0;
+    monitorGains.fill(0); monitorGains[activeMonitor]=1;
     fifo.reset(); consumed = 0; primed = false; shortReads = 0;
     auto reader = createReader();
     if (!reader) { deviceMessage = "The audio file is no longer readable"; return; }
     audioWorker.start([this, first, reader=std::move(reader)](const std::atomic<bool>& cancelled) mutable {
+        juce::ScopedNoDenormals noDenormals;
+        stage::PercussionBank bandpass(streamRate);
         juce::AudioFormatReaderSource source(reader.release(),true);
         juce::ResamplingAudioSource converted(&source,false,2);
         bool resample = fileRate != streamRate;
@@ -101,16 +106,25 @@ void Playback::startAudio(double seconds, bool resume) {
         output->prepareToPlay(512,streamRate);
         source.setNextReadPosition(first);
         juce::int64 produced = 0;
-        juce::AudioBuffer<float> buffer(2,512);
+        juce::AudioBuffer<float> buffer(2,512),filtered(wetChannels,512);
         while (!cancelled.load() && produced < streamLength) {
             int count = int(std::min<juce::int64>(512,streamLength-produced));
             if (fifo.getFreeSpace() < count) { std::this_thread::sleep_for(2ms); continue; }
             output->getNextAudioBlock({&buffer,0,count});
+            for (int i=0;i<count;++i) {
+                const auto wet=bandpass.sample(buffer.getSample(0,i),buffer.getSample(1,i));
+                for (size_t band=0;band<wet.size();++band)
+                    for (int ch=0;ch<2;++ch) filtered.setSample(int(2*band)+ch,i,wet[band][ch]);
+            }
             int a,n,b,m;
             fifo.prepareToWrite(count,a,n,b,m);
             for (int ch=0; ch<2; ++ch) {
                 ring.copyFrom(ch,a,buffer,ch,0,n);
                 if (m) ring.copyFrom(ch,b,buffer,ch,n,m);
+            }
+            for (int k=0;k<wetChannels;++k) {
+                ring.copyFrom(2+k,a,filtered,k,0,n);
+                if (m) ring.copyFrom(2+k,b,filtered,k,n,m);
             }
             fifo.finishedWrite(n+m);
             produced += n+m;
@@ -122,16 +136,50 @@ void Playback::startAudio(double seconds, bool resume) {
     if (!outputAvailable && deviceMessage.isEmpty()) deviceMessage = "Stereo output unavailable";
     running = resume && outputAvailable;
 }
+void Playback::listenToBand(int band,int channel) {
+    requestedMonitor=channel>=0 && channel<3 && band>=0 && band<int(stage::percussionBands.size())
+        ? 1+3*band+channel : 0;
+}
+void Playback::renderOutput(float* const* out,int outputs,int offset,int first,int count) {
+    const int channels=std::min(2,outputs);
+    int i=0;
+    for (;i<count && rampLeft>0;++i) {
+        for (int mode=0;mode<monitorModes;++mode)
+            monitorGains[mode]+=((mode==activeMonitor ? 1.f : 0.f)-monitorGains[mode])/rampLeft;
+        --rampLeft;
+        for (int ch=0;ch<channels;++ch) {
+            if (!out[ch]) continue;
+            float value=monitorGains[0]*ring.getSample(ch,first+i);
+            for (int band=0;band<int(stage::percussionBands.size());++band) {
+                const int k=2+2*band;
+                value+=monitorGains[1+3*band+ch]*ring.getSample(k+ch,first+i);
+                value+=monitorGains[3+3*band]*.5f*(ring.getSample(k,first+i)-ring.getSample(k+1,first+i));
+            }
+            out[ch][offset+i]=value;
+        }
+    }
+    for (int ch=0;ch<channels && i<count;++ch) {
+        if (!out[ch]) continue;
+        const int lane=(activeMonitor-1)%3;
+        const int left=2+2*((activeMonitor-1)/3);
+        if (activeMonitor && lane==2) {
+            for (int j=i;j<count;++j) out[ch][offset+j]=.5f*(ring.getSample(left,first+j)-ring.getSample(left+1,first+j));
+        } else if (!activeMonitor || ch==lane) {
+            const int source=activeMonitor ? left+ch : ch;
+            juce::FloatVectorOperations::copy(out[ch]+offset+i,ring.getReadPointer(source,first+i),count-i);
+        }
+    }
+}
 void Playback::audioDeviceIOCallbackWithContext(const float* const*,int,float* const* out,int outputs,
                                                 int count,const juce::AudioIODeviceCallbackContext& context) {
     for (int ch=0; ch<outputs; ++ch) if (out[ch]) juce::FloatVectorOperations::clear(out[ch],count);
     if (!running || !primed || !outputAvailable || hardwareRate != streamRate) return;
     int a,n,b,m;
     fifo.prepareToRead(count,a,n,b,m);
-    for (int ch=0; ch<std::min(2,outputs); ++ch) if (out[ch]) {
-        juce::FloatVectorOperations::copy(out[ch],ring.getReadPointer(ch,a),n);
-        if (m) juce::FloatVectorOperations::copy(out[ch]+n,ring.getReadPointer(ch,b),m);
-    }
+    const int target=requestedMonitor.load();
+    if (target!=activeMonitor) { activeMonitor=target; rampLeft=std::max(1,int(.010*streamRate)); }
+    renderOutput(out,outputs,0,a,n);
+    if (m) renderOutput(out,outputs,n,b,m);
     if (n+m>0) {
         const double now=juce::Time::getMillisecondCounterHiRes()*.001;
         const double host=context.hostTimeNs ? double(*context.hostTimeNs)*1e-9 : 0.0;
@@ -145,9 +193,11 @@ void Playback::audioDeviceIOCallbackWithContext(const float* const*,int,float* c
     if (consumed.fetch_add(n+m) + n+m >= streamLength) running = false;
     else if (n+m < count) ++shortReads;
 }
-void Playback::configure(stage::Config c) {
+bool Playback::configure(stage::Config c) {
+    if (config==c) return false;
     config = c;
     if (createReader) startAnalysis(audiblePosition());
+    return true;
 }
 void Playback::startAnalysis(double seconds) {
     analysisWorker.stop();
@@ -245,4 +295,13 @@ stage::Frame Playback::scene(const stage::SceneSettings& settings,double trimMs)
     const auto& result=*std::prev(next);
     sceneAge=1000.0*(target-result.sample)/fileRate;
     return result;
+}
+
+void Playback::percussionHistory(std::vector<stage::PercussionPoint>& history,std::int64_t pictureSample) const {
+    history.clear();
+    const auto start=pictureSample-std::llround(2*fileRate)-config.fftSize;
+    auto first=std::lower_bound(recent.begin(),recent.end(),start,
+        [](const stage::Frame& frame,auto sample){return frame.percussion.sample<sample;});
+    for (;first!=recent.end() && first->percussion.sample<=pictureSample+config.fftSize;++first)
+        history.push_back(first->percussion);
 }

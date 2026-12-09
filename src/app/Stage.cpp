@@ -214,6 +214,21 @@ void Stage::paint(juce::Graphics& g) {
         g.fillRoundedRectangle(glyph.balance.x-1.5f,markingY-3,3,6,1.5f);
         hits.emplace_back(o.id,bar.expanded(4));
     }
+    if (pinned && (mapping.perspectiveView || mapping.energyLayer!=2)) {
+        auto anchor=project(pinned->pan,mapping.peakCentre?pinned->peakHz:pinned->centreHz,mappedDepth(*pinned));
+        const bool missing=std::none_of(order.begin(),order.end(),[&](auto* o){return o->id==pinned->id;});
+        const bool held=missing || pinned->releasing;
+        juce::String label="Part "+juce::String(pinned->id);
+        if (held) label+=missing ? "  last seen" : "  held";
+        const float tagWidth=held?116.f:70.f;
+        auto tag=juce::Rectangle<float>(std::clamp(anchor.x+12,x0,x1-tagWidth),
+                                       std::clamp(anchor.y-27,y0,y1-21),tagWidth,20);
+        auto colour=held ? ink::muted : ink::colour(pinned->id);
+        line(anchor,{std::clamp(anchor.x,tag.getX(),tag.getRight()),tag.getBottom()},colour);
+        g.setColour(ink::background); g.fillRoundedRectangle(tag,3);
+        g.setColour(colour); g.drawEllipse(anchor.x-3,anchor.y-3,6,6,1);
+        ink::text(g,label,tag.reduced(4,0),12,colour,juce::Justification::centred);
+    }
     g.setColour(ink::line); g.drawRoundedRectangle(area.reduced(.5f),9,1);
 }
 void Stage::mouseDown(const juce::MouseEvent& e) {

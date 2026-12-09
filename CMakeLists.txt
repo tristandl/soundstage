@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Soundstage VERSION 0.3.0 LANGUAGES C CXX)
+project(Soundstage VERSION 0.4.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -24,7 +24,7 @@ target_link_libraries(soundstage_core PRIVATE juce::juce_dsp)
 juce_add_gui_app(Soundstage PRODUCT_NAME "Soundstage"
     BUNDLE_ID "audio.soundstage.analyser" COMPANY_NAME "Soundstage"
     NEEDS_CURL FALSE NEEDS_WEB_BROWSER FALSE)
-target_sources(Soundstage PRIVATE src/app/Main.cpp src/app/Playback.cpp src/app/Stage.cpp)
+target_sources(Soundstage PRIVATE src/app/Main.cpp src/app/PercussionView.cpp src/app/Playback.cpp src/app/Stage.cpp)
 target_link_libraries(Soundstage PRIVATE soundstage_core juce::juce_gui_basics
     juce::juce_audio_devices juce::juce_audio_formats)
 juce_add_binary_data(reference_audio SOURCES assets/reference.wav)

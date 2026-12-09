@@ -164,6 +164,49 @@ void quietStereoDetail() {
     for (int r=0;r<stage::frequencyBands;++r) for (int c=0;c<stage::panColumns;++c)
         if (c!=stage::panColumns/2) check(centred.energy[r*stage::panColumns+c]<1e-10f,"Invented lateral energy");
 }
+void percussionHistory() {
+    // A quiet shaker-like pulse occupies only a few hops and need never win a bar.
+    // Place four high-frequency noise bursts on the left over a loud shared bass.
+    std::mt19937 rng(108);
+    std::uniform_real_distribution<float> noise(-1,1);
+    float previous=0;
+    auto frames=run(130,{},[&](int n) {
+        float bass=.4f*tone(n,94),white=noise(rng);
+        float hit=(n>=rate/2 && n<rate*3/2 && n%(rate/4)<rate/32) ? .018f*(white-previous) : 0;
+        previous=white;
+        return std::pair{bass+hit,bass};
+    });
+    int attacks=0; bool wasHit=false;
+    for (auto& f : frames) {
+        const auto& p=f.percussion;
+        check(p.sample==f.sample-360,"Percussion history drifted off the audio hop");
+        const bool hit=p.power[1][0]>1e-6f;
+        if (hit && !wasHit) ++attacks;
+        if (hit) {
+            check(p.power[1][0]>50*p.power[1][1],"Directional percussion lost its channel");
+            check(std::abs(4*p.power[1][2]/p.power[1][0]-1)<.08f,"Side audition lost the panned pulse");
+        } else if (p.sample<rate/2) check(p.power[1][2]==0,"Centred bass leaked into the side history");
+        wasHit=hit;
+    }
+    check(attacks==4,"A brief percussion pulse was lost in the busier mix");
+    // Trade two tones at a constant RMS within the same listening band.
+    // The narrow-band change should still leave a visible onset.
+    auto change=run(100,{},[](int n) {
+        const float x=.05f*tone(n,n<rate/2?6000:9000);
+        return std::pair{x,x};
+    });
+    float strongestRise=0,steadyRise=0;
+    for (const auto& f : change) {
+        const auto& p=f.percussion;
+        if (std::abs(p.fluxSample-rate/2)<rate*.045) strongestRise=std::max(strongestRise,p.flux[1][0]);
+        if (p.fluxSample>rate*.7) steadyRise=std::max(steadyRise,p.flux[1][0]);
+        check(p.flux[1][2]==0,"A shared treble accent appeared in the sides lane");
+    }
+    check(strongestRise>.15f && steadyRise<.02f,"Spectral accents failed on a constant-level change of register");
+    stage::PercussionBank lowRate(8000);
+    auto unavailable=lowRate.sample(1,1);
+    check(unavailable[1][0]==0 && unavailable[2][1]==0,"A band above Nyquist gave a false reading");
+}
 void visualTiming() {
     for (int fileRate : {24000,48000}) for (int window : {1024,2048,4096}) {
         stage::Config cfg; cfg.fftSize=window;
@@ -209,7 +252,7 @@ void mapping() {
 }
 int main() {
     try {
-        spatial(); groupingAndLifetime(); spectralInterval(); timing(); visualTiming(); quietStereoDetail(); mapping();
+        spatial(); groupingAndLifetime(); spectralInterval(); timing(); visualTiming(); percussionHistory(); quietStereoDetail(); mapping();
         std::cout<<"Passed stereo, spectral, level, tracking, silence, timing, lookahead and mapping checks.\n";
     } catch (const std::exception& ex) {std::cerr<<ex.what()<<"\n"; return 1;}
 }

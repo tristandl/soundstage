@@ -1,4 +1,5 @@
 #pragma once
+#include "Percussion.h"
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -11,7 +12,10 @@ struct Config {
     int lookaheadMs = 200;
     float coverage = 0.80f;
     float grouping = 1.0f;
+    bool operator==(const Config&) const = default;
 };
+
+struct MeterLevels { float absoluteDb, relativeDb; };
 
 struct Object {
     int id{};
@@ -23,6 +27,7 @@ struct Object {
     float confidence{}, presence{1.0f};
     bool releasing{};
     float rmsDbfs{-120}, belowLoudestDb{-120};
+    std::optional<MeterLevels> displayMeter; // ballistics for the bar, separate from the inspector reading
     float registerDb{-120}; // level relative to the strongest recent group in the same register
     float confirmedDb{-120}; // minimum sustained relative level within the lookahead window
 };
@@ -34,6 +39,7 @@ struct Frame {
     std::vector<Object> objects;
     std::int64_t energySample{}; // temporal centroid of the windowed stereo energy
     StereoEnergy energy{}; // linear power, quarter octaves from 20 Hz and pan from -1 to +1
+    PercussionPoint percussion{};
 };
 
 struct DepthWeights {
