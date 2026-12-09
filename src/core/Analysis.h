@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -14,17 +15,25 @@ struct Config {
 
 struct Object {
     int id{};
+    int trebleSide{}; // -1/+1 for a connected directional treble region
     float left{}, right{}, pan{}, centreHz{}, peakHz{}, lowHz{}, highHz{};
     float levelDb{}, relativeDb{}, coherence{}, sideFraction{};
     float directPower{}, reflectedPower{}, delayedEvidence{};
     float lowFraction{}, highFraction{}, lowLoss{}, highLoss{};
     float confidence{}, presence{1.0f};
     bool releasing{};
+    float rmsDbfs{-120}, belowLoudestDb{-120};
+    float registerDb{-120}; // level relative to the strongest recent group in the same register
+    float confirmedDb{-120}; // minimum sustained relative level within the lookahead window
 };
 
+inline constexpr int frequencyBands=41, panColumns=21;
+using StereoEnergy = std::array<float, frequencyBands*panColumns>;
 struct Frame {
     std::int64_t sample{};
     std::vector<Object> objects;
+    std::int64_t energySample{}; // temporal centroid of the windowed stereo energy
+    StereoEnergy energy{}; // linear power, quarter octaves from 20 Hz and pan from -1 to +1
 };
 
 struct DepthWeights {
@@ -34,7 +43,8 @@ struct DepthWeights {
 };
 
 float depth(const Object&, const DepthWeights&);
-float opacity(const Object&, float floor, float rangeDb, float curve);
+float opacity(const Object&, float floor, float rangeDb, float curve,
+              std::optional<float> fixedReferenceDbfs = {});
 
 // One causal hop in, at most one timestamped frame out. The first input sample
 // is firstSample. A frame's timestamp is its exclusive trailing window end.

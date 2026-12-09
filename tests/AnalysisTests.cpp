@@ -1,4 +1,7 @@
 #include "Analysis.h"
+#include "DisplayScene.h"
+#include "PlaybackTiming.h"
+#include "SpectralGeometry.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -35,6 +38,8 @@ void spatial() {
     for (auto gains : {std::pair{1.f,1.f},{1.f,0.f},{0.f,1.f},{1.f,.5f}}) {
         auto frames=run(60,c,[&](int n){float s=.5f*tone(n,750);return std::pair{s*gains.first,s*gains.second};});
         float target=(gains.second-gains.first)/(gains.first+gains.second);
+        const float expectedRms=10*std::log10(.0625f*(gains.first*gains.first+gains.second*gains.second));
+        check(std::abs(strongest(frames[10]).rmsDbfs-expectedRms)<.05f,"Incorrect stereo mean-square calibration");
         int id=strongest(frames[10]).id;
         for (size_t i=11; i<frames.size(); ++i) {
             auto o=strongest(frames[i]);
@@ -98,20 +103,113 @@ void timing() {
     auto second=run(100,instant,signal);
     check(strongest(second.back()).levelDb==strongest(base.back()).levelDb,"Non-deterministic result");
 }
+void spectralInterval() {
+    // Equally energetic, bin-centred tones spanning a continuous register.
+    auto broad=[](int sample) {
+        float x=0;
+        for (int bin=32;bin<=160;bin+=2) {
+            const double phase=.31*bin*bin;
+            x+=.012f*std::sin(2*std::numbers::pi*bin*sample/2048+phase);
+        }
+        return std::pair{x,x};
+    };
+    stage::Config cfg;
+    auto wide=strongest(run(30,cfg,broad).back());
+    check(std::abs(wide.lowHz-1050)<130 && std::abs(wide.highHz-3450)<130,
+          "Broadband source did not span its middle 80% of energy");
+    cfg.coverage=.5f;
+    const auto narrow=strongest(run(30,cfg,broad).back());
+    check(narrow.lowHz>wide.lowHz && narrow.highHz<wide.highHz,"Adjusting coverage should change both edges");
+    auto bounds=stage::spectralBounds(15,157,94,false,1,5,58);
+    check(bounds.top==15 && bounds.bottom==157,"Measured edges were clamped");
+    bounds=stage::spectralBounds(14,18,112,false,1,5,58);
+    check(bounds.top==14 && bounds.bottom==18,"Slow centre moved the measured interval");
+    bounds=stage::spectralBounds(80,80,81,false,1,5,58);
+    check(bounds.bottom-bounds.top==1,"Single-bin tones need a visible stroke");
+    bounds=stage::spectralBounds(15,157,94,true,1,5,58);
+    check(std::abs(bounds.bottom-bounds.top-58)<.001f,"Custom height limits");
+}
+void quietStereoDetail() {
+    auto song=[](int n) {
+        float middle=.32f*tone(n,94)+.20f*tone(n,188)+.12f*tone(n,375)+.08f*tone(n,750);
+        const float pulse=.3f+.7f*std::exp(-float(n%(rate/6))/(rate*.035f));
+        const float hat=pulse*(.007f*tone(n,6000)+.006f*tone(n,6797));
+        const float right=.015f*tone(n,1875);
+        return std::pair{middle+hat+.2f*right,middle+.24f*hat+right};
+    };
+    auto frames=run(160,{},song);
+    stage::DisplayScene scene({100,1,.32f});
+    int highLeft=0,midRight=0,seen=0;
+    for (auto& f : frames) {
+        f.sample=f.energySample;
+        const auto shown=scene.advance(f,rate);
+        if (f.sample<rate/2) continue;
+        ++seen;
+        check(shown.objects.size()<=10,"Stereo detail bypassed the object limit");
+        highLeft+=std::any_of(shown.objects.begin(),shown.objects.end(),[](const auto& o){
+            return !o.releasing && o.centreHz>4500 && o.pan<-.35f;
+        });
+        midRight+=std::any_of(shown.objects.begin(),shown.objects.end(),[](const auto& o){
+            return !o.releasing && o.centreHz>1500 && o.centreHz<2500 && o.pan>.4f;
+        });
+        float left=0,right=0;
+        for (int row=32;row<stage::frequencyBands;++row)
+            for (int col=0;col<stage::panColumns;++col)
+                (col<stage::panColumns/2 ? left : right)+=f.energy[row*stage::panColumns+col];
+        check(left>4*right && left>1e-9f,"Stereo field lost left treble energy");
+    }
+    check(highLeft>seen*.9 && midRight>seen*.9,"Quieter lateral detail was crowded out");
+    auto centred=run(60,{},[](int n){float x=.4f*tone(n,750);return std::pair{x,x};}).back();
+    check(centred.objects.size()==1,"A single centred tone split into multiple objects");
+    for (int r=0;r<stage::frequencyBands;++r) for (int c=0;c<stage::panColumns;++c)
+        if (c!=stage::panColumns/2) check(centred.energy[r*stage::panColumns+c]<1e-10f,"Invented lateral energy");
+}
+void visualTiming() {
+    for (int fileRate : {24000,48000}) for (int window : {1024,2048,4096}) {
+        stage::Config cfg; cfg.fftSize=window;
+        stage::Analyser analyser(fileRate,cfg);
+        stage::DisplayScene scene;
+        const int onset=int(.35*fileRate), end=int(.55*fileRate), hop=analyser.hop();
+        std::vector<float> block(hop);
+        std::int64_t first=-1;
+        for (int start=0;start<fileRate;start+=hop) {
+            for (int j=0;j<hop;++j) {
+                const int t=start+j;
+                block[j]=t>=onset && t<end ? .5f*std::sin(2*std::numbers::pi*750*t/fileRate) : 0.f;
+            }
+            if (auto f=analyser.push(block.data(),block.data())) {
+                f->sample=f->energySample;
+                if (!scene.advance(*f,fileRate).objects.empty() && first<0) first=f->sample;
+            }
+        }
+        std::cout<<fileRate<<" Hz, "<<window<<" FFT: first bar at "<<1000.*first/fileRate<<" ms for a 350 ms onset\n";
+        check(first>=onset && first-onset<hop,"A confirmed note missed its onset by more than a hop");
+    }
+    check(stage::validOutputTime(100,100.025) && !stage::validOutputTime(100,0)
+          && !stage::validOutputTime(100,8),"Invalid audio timestamp accepted");
+    check(std::abs(stage::audibleStreamSeconds(100.04,100.02,48000,0,4096)-.02)<1e-9,"Block interpolation");
+    check(stage::audibleStreamSeconds(99,100,48000,1200,4800)==.025,"Resume before first output");
+    check(stage::audibleStreamSeconds(103,100,48000,0,4800)==.1,"Pause or EOF overshoot");
+    check(stage::pictureTime(1,250,4)==1.25 && stage::pictureTime(1,-250,4)==.75,"Signed picture advance");
+    check(stage::pictureTime(0,-250,4)==0 && stage::pictureTime(4,250,4)==4,"Trim at transport limits");
+}
 void mapping() {
     stage::Object o; o.directPower=.8f; o.reflectedPower=.2f; o.lowLoss=.3f; o.highLoss=.6f;
-    o.relativeDb=-18; o.delayedEvidence=.4f;
+    o.relativeDb=-18; o.belowLoudestDb=-18; o.rmsDbfs=-28; o.delayedEvidence=.4f;
     stage::DepthWeights w{0,0,0,0,0};
     check(stage::depth(o,w)==0,"Zeroed depth cues");
     w.lowLoss=1; check(std::abs(stage::depth(o,w)-.3f)<1e-6f,"LF weight");
     w={0,0,0,0,1}; check(std::abs(stage::depth(o,w)-.6f)<1e-6f,"HF weight");
     w={1,0,0,0,0}; check(std::abs(stage::depth(o,w)-.2f)<1e-6f,"Reflection energy ratio");
+    check(std::abs(stage::opacity(o,.2f,36,1,-10)-.6f)<.001f,"Fixed reference uses dBFS");
+    o.rmsDbfs=-5;
+    check(stage::opacity(o,.2f,36,1,-10)==1,"Loud sounds reach full opacity");
     check(stage::opacity(o,.2f,36,1)>.59f && stage::opacity(o,.2f,36,1)<.61f,"Opacity curve");
 }
 }
 int main() {
     try {
-        spatial(); groupingAndLifetime(); timing(); mapping();
+        spatial(); groupingAndLifetime(); spectralInterval(); timing(); visualTiming(); quietStereoDetail(); mapping();
         std::cout<<"Passed stereo, spectral, level, tracking, silence, timing, lookahead and mapping checks.\n";
     } catch (const std::exception& ex) {std::cerr<<ex.what()<<"\n"; return 1;}
 }

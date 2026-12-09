@@ -1,4 +1,5 @@
 #include "DisplayScene.h"
+#include "PlaybackTiming.h"
 #include <algorithm>
 #include <cmath>
 
@@ -24,8 +25,7 @@ Object smooth(const Object& old, const Object& measured, float a) {
     o.pan = std::lerp(old.pan,o.pan,a);
     o.centreHz = blendHz(old.centreHz,o.centreHz,a);
     o.peakHz = blendHz(old.peakHz,o.peakHz,a);
-    o.lowHz = blendHz(old.lowHz,o.lowHz,a);
-    o.highHz = blendHz(old.highHz,o.highHz,a);
+    // Percentiles and RMS describe the current sound, even when motion is slow.
     // Smooth the proportion used by the depth mapping independently of level.
     float share = std::lerp(reflectionShare(old),reflectionShare(o),a);
     float total = o.directPower + o.reflectedPower;
@@ -55,28 +55,41 @@ Frame DisplayScene::advance(const Frame& input, double rate) {
 
     // Match surviving DSP IDs first. A returning sound with a new DSP ID
     // may reclaim a held bar only when its pan and register both agree.
+    // At higher sensitivity a locally strong part can compete with the
+    // bass and lead. Bound the boost so a quiet noise floor stays quiet.
+    auto prominence=[&](const Object& o) {
+        float weight=std::min(1.f,settings.sensitivity*.014f);
+        float boost=std::clamp(o.registerDb-o.relativeDb,0.f,32.f)*weight;
+        return std::min(0.f,o.relativeDb+boost);
+    };
     auto observe = [&](Track& t, const Object& o) {
         t.shape = smooth(t.shape,o,motion);
-        t.salience = std::lerp(t.salience,o.relativeDb,level);
+        t.salience = std::lerp(t.salience,prominence(o),level);
         t.lastSeen = now;
         t.sourceId = o.id;
     };
+    for (auto& t : tracks) {
+        t.shape.rmsDbfs=-120;
+        t.shape.belowLoudestDb=-120;
+    }
     std::vector<const Object*> newSources;
     for (const auto& o : input.objects) {
         if (o.releasing || o.levelDb < -78) continue;
         auto found = std::find_if(tracks.begin(),tracks.end(),[&](auto& t){return t.sourceId==o.id;});
         if (found != tracks.end()) {
-            if (o.relativeDb >= threshold-4) observe(*found,o);
-        } else if (o.relativeDb >= threshold) {
+            found->shape.rmsDbfs=o.rmsDbfs;
+            found->shape.belowLoudestDb=o.belowLoudestDb;
+            if (prominence(o) >= threshold-4) observe(*found,o);
+        } else if (prominence(o) >= threshold) {
             newSources.push_back(&o);
         }
     }
-    std::stable_sort(newSources.begin(),newSources.end(),[](auto* a,auto* b){return a->relativeDb>b->relativeDb;});
+    std::stable_sort(newSources.begin(),newSources.end(),[&](auto* a,auto* b){return prominence(*a)>prominence(*b);});
     for (auto* o : newSources) {
         Track* match = nullptr;
         float best = 1;
         for (auto& t : tracks) {
-            if (!t.displayId || t.lastSeen == now) continue;
+            if (!t.displayId || t.lastSeen == now || t.shape.trebleSide!=o->trebleSide) continue;
             // The old DSP ID can still return during its own short release.
             if (std::any_of(input.objects.begin(),input.objects.end(),
                             [&](const Object& raw){return raw.id==t.sourceId;})) continue;
@@ -85,13 +98,13 @@ Frame DisplayScene::advance(const Frame& input, double rate) {
             if (cost < best) { match = &t; best = cost; }
         }
         if (match) observe(*match,*o);
-        else tracks.push_back({*o,o->id,0,now,now,0,o->relativeDb});
+        else tracks.push_back({*o,o->id,0,now,now,0,prominence(*o)});
     }
 
     std::vector<Track*> challengers;
     for (auto& t : tracks) {
-        const double attack = t.salience > -6 ? .045 : .105;
-        if (!t.displayId && t.lastSeen==now && now-t.firstSeen>=attack && t.salience>=threshold)
+        const double attack = admissionSeconds(t.salience);
+        if (!t.displayId && t.lastSeen==now && (now-t.firstSeen>=attack || t.shape.confirmedDb>=threshold) && t.salience>=threshold)
             challengers.push_back(&t);
     }
     std::stable_sort(challengers.begin(),challengers.end(),[](auto* a,auto* b){return a->salience>b->salience;});
@@ -101,13 +114,23 @@ Frame DisplayScene::advance(const Frame& input, double rate) {
             // An incumbent gets a minimum reading time. Afterwards another
             // part must lead by 6 dB, with a gentler barrier as the incumbent fades.
             Track* weakest = nullptr;
-            float score = t->salience-6.f;
+            auto separation=[](const Object& a,const Object& b) {
+                return std::abs(std::log2(a.centreHz/b.centreHz))/.9f+std::abs(a.pan-b.pan)/.4f;
+            };
+            auto crowding=[&](const Track& candidate) {
+                float nearest=1;
+                for (const auto& other : tracks)
+                    if (other.displayId && &other!=&candidate)
+                        nearest=std::min(nearest,separation(other.shape,candidate.shape));
+                return (1-nearest)*14.f*settings.sensitivity*.01f;
+            };
+            float score = t->salience-crowding(*t)-6.f;
             for (auto& incumbent : tracks) {
                 if (!incumbent.displayId || now-incumbent.admitted < hold) continue;
-                float sustained = incumbent.salience - float(12*(now-incumbent.lastSeen)/hold);
+                float sustained = incumbent.salience-crowding(incumbent) - float(12*(now-incumbent.lastSeen)/hold);
                 if (sustained < score) { weakest = &incumbent; score = sustained; }
             }
-            if (!weakest) break;
+            if (!weakest) continue;
             weakest->displayId = 0;
             weakest->firstSeen = now;
         } else {
@@ -117,7 +140,7 @@ Frame DisplayScene::advance(const Frame& input, double rate) {
         t->admitted = now;
     }
 
-    Frame result{input.sample,{}};
+    Frame result{input.sample,{},input.energySample,input.energy};
     for (const auto& t : tracks) {
         if (!t.displayId) continue;
         auto o = t.shape;

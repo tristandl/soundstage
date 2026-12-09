@@ -18,13 +18,16 @@ struct Mapping {
     float minHeight = 5, maxHeight = 58, perspective = .34f;
     float elevation = 35.0f, shadowStrength = .80f;
     float opacityFloor = .16f, dynamicRange = 42, opacityCurve = 1.0f;
-    bool peakCentre{};
+    float haze=.85f, referenceDbfs=-10;
+    int energyLayer=1;
+    bool peakCentre{}, perspectiveView{}, customHeight{}, fixedReference{};
     bool operator==(const Mapping&) const = default;
 };
 class Stage final : public juce::Component {
 public:
     Mapping mapping;
     stage::Frame frame;
+    float sensitivity=50;
     int selection = 0;
     std::function<void(int)> onSelect;
     void paint(juce::Graphics&) override;

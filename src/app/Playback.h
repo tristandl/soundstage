@@ -6,6 +6,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <limits>
 #include <thread>
 
 class Playback final : private juce::AudioIODeviceCallback {
@@ -26,7 +27,9 @@ public:
     const juce::String& title() const { return name; }
     bool isReference() const { return demo; }
     const juce::String& deviceError() const { return deviceMessage; }
-    stage::Frame scene(const stage::SceneSettings&);
+    stage::Frame scene(const stage::SceneSettings&, double trimMs=0);
+    bool hasDeviceTimestamp() const { return timestamped.load(); }
+    double frameAgeMs() const { return sceneAge; }
     double analysisMs() const { return costMs.load(); }
     int underruns() const { return shortReads.load(); }
     int outputLatencyMs() const;
@@ -56,7 +59,9 @@ private:
     juce::AudioBuffer<float> ring{2, capacity};
     juce::AbstractFifo fifo{capacity};
     std::atomic<bool> running{}, primed{}, deviceChanged{}, outputAvailable{};
-    std::atomic<juce::int64> consumed{};
+    std::atomic<juce::int64> consumed{}, resumeSample{};
+    std::atomic<double> outputEpoch{std::numeric_limits<double>::quiet_NaN()};
+    std::atomic<bool> timestamped{};
     std::atomic<double> hardwareRate{}, costMs{};
     std::atomic<int> latency{}, block{}, shortReads{};
     std::mutex frameMutex;
@@ -66,7 +71,8 @@ private:
     std::deque<stage::Frame> recent;
     stage::DisplayScene displayScene;
     stage::SceneSettings sceneSettings;
-    stage::Frame displayed;
+    std::deque<stage::Frame> rendered;
+    double sceneAge{};
     juce::int64 viewStart{};
     bool sceneResetPending{};
     static constexpr double historySeconds = 3.0;

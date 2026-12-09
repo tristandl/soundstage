@@ -40,12 +40,15 @@ void persistenceAndMotion() {
     stage::Frame f{0,{tone}};
     for (int t=0;t<=150;t+=15) { f.sample=t; scene.advance(f,1000); }
     f.objects[0]=source(10,880,.6f,-12);
+    f.objects[0].rmsDbfs=-28; f.objects[0].belowLoudestDb=-17;
     f.objects[0].reflectedPower=f.objects[0].directPower;
     f.sample=165;
     auto moved=scene.advance(f,1000).objects.at(0);
     check(moved.pan<-.50f && moved.centreHz<470 && moved.peakHz<470 && moved.left<-.5f
-          && moved.lowHz<450 && moved.highHz<500 && stage::depth(moved,{})<.15f,
+          && stage::depth(moved,{})<.15f,
           "A single hop jumped in pan, frequency, width or depth");
+    check(moved.lowHz==f.objects[0].lowHz && moved.highHz==f.objects[0].highHz
+          && moved.rmsDbfs==-28 && moved.belowLoudestDb==-17,"Bandwidth or loudness lagged behind a note");
     for (int t=180;t<=1155;t+=15) { f.sample=t; scene.advance(f,1000); }
     auto settled=scene.advance(f,1000).objects.at(0);
     check(settled.pan>.53f && settled.centreHz>845,"A sustained movement failed to settle within about one second");
@@ -55,6 +58,7 @@ void persistenceAndMotion() {
     for (int t=1170;t<=1305;t+=15) { f.sample=t; scene.advance(f,1000); }
     f.objects.clear(); f.sample=1815;
     auto held=scene.advance(f,1000).objects.at(0);
+    check(held.rmsDbfs<=-120 && held.belowLoudestDb<=-120,"Held bar retained an old loudness reading");
     check(held.id==10 && held.releasing && held.presence>0 && held.presence<1,"No fading hold across a dropout");
     f.sample=1830; f.objects={source(18,878,.58f,-8)};
     auto back=scene.advance(f,1000);

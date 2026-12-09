@@ -1,8 +1,10 @@
 # Soundstage
 
-Soundstage is a standalone desktop listening experiment. Open a stereo WAV or AIFF, play it, and click a bar to inspect the sound that produced it. The bundled 12-second reference mix starts paused. It uses the same audio and analysis paths as an opened file.
+Soundstage is a standalone desktop listening experiment. Open a stereo WAV, AIFF or MP3, play it, and click a bar to inspect the sound that produced it. The bundled 12-second reference mix starts paused. It uses the same audio and analysis paths as an opened file.
 
-Horizontal boundaries show estimated stereo extent. The vertical axis shows frequency on a logarithmic scale, and bar height shows the selected interval of spectral energy. Opacity follows relative level. Perspective shows an experimental estimate of perceptual depth. Each bar casts a shadow at its estimated position on the floor. Select a bar to trace its height down to the matching footprint.
+The default **Frequency plane** maps stereo balance left to right and frequency bottom to top on a logarithmic scale. The blue field shows measured stereo energy before grouping. Coloured bars show the parts the tracker can follow. A small mark locates each part’s balance inside its stereo extent. By default the upper and lower edges show the 90th and 10th energy percentiles. A narrow tone makes a thin mark and broadband material makes a taller bar.
+
+Estimated distance softens the edges and shifts the colour toward grey. It does not move a sound up the frequency axis in the plane. **Perspective stage** offers the camera and floor shadows. In either view, opacity follows the current level of the part.
 
 ## Run on an Apple Silicon Mac
 
@@ -21,11 +23,16 @@ For an existing JUCE 8.0.6 checkout, pass `-DFETCHCONTENT_SOURCE_DIR_JUCE=/path/
 
 ## Listen and experiment
 
-- Choose **Open file...** or drop a two-channel WAV or AIFF onto the window. Press **Play** or Space, drag the timeline to seek, and use **Restart** or Home to return to the beginning.
+- Choose **Open file...** or drop a two-channel WAV, AIFF or MP3 onto the window. Press **Play** or Space, drag the timeline to seek, and use **Restart** or Home to return to the beginning.
 - Click a bar or choose its ID in **Inspector**. Read the stereo boundaries, spectral interval, level, tracking confidence and individual depth cues.
-- Drag **Sensitivity** above the stage to decide how much to show. At 50% the display admits sustained parts within 26 dB of the mix reference and shows up to six bars. The range runs from two prominent bars to ten including quieter sounds. The count shows visible bars and the current limit.
-- In **Controls**, **Hold time** sets how long a missing part can keep its place as it fades (default one second). **Motion smoothing** sets the response time for placement, bandwidth, level and depth. At 0.32 seconds, a sustained change settles about 95% of the way in a second. **Camera elevation** starts at 35 degrees and **Floor shadow strength** can be dialled down to zero. All four controls and sensitivity are saved in presets and work on a paused passage.
-- Open **Controls** to adjust cue weights independently, change perspective or viewing angle, tune opacity, switch between weighted frequency centre and dominant bin, or adjust the spectral energy interval. **Save**, **Load** and **Reset** let you compare settings between sessions.
+- Drag **Sensitivity** to choose how much to show, from two bars to ten. The default is six. Higher sensitivity gives quieter parts that stand out within their own register more chance to appear. Crowded regions get lower priority when a different part competes for a slot.
+- In **Controls → Stage view**, choose the frequency plane or perspective and adjust **Depth haze**. The plane’s **Stereo energy layer** can be shown under the bars, viewed alone or switched off. Sensitivity also sets how much low-level detail the layer reveals. The field represents left/right level balance per frequency bin.
+- **Hold time** keeps an identity in place across short gaps (one second by default). **Motion smoothing** steadies the balance, extent, frequency marker and depth. The default 0.32-second time constant settles a sustained movement about 95% in one second. Measured bar height and opacity follow the current audio independently.
+- **Picture advance (ms)** trims the automatic sync by up to 500 ms in either direction. Use a positive value if the picture looks late, or a negative value if it looks early. The trim also works on a paused passage.
+- **Opacity reference** defaults to the loudest active object. Choose **Fixed RMS level** to compare across time, starting at −10 dBFS. Levels at or above the reference reach full opacity. **Dynamic range**, **Opacity floor** and **Opacity curve** control how quieter parts appear. The inspector shows the stereo RMS estimate and the difference from the loudest active part.
+- **Energy percentiles** sets the fraction of each group’s energy covered vertically (0.80 by default). **Custom height mapping** enables the pixel scale and limits. **Frequency centre** chooses the centre or dominant-bin marker.
+- Scroll over the controls to move through the panel. Click or drag a slider to adjust it. **Save**, **Load** and **Reset** let you compare settings between sessions.
+
 - For a repeatable listening comparison, pause at a passage, set every depth weight to zero, and bring up one cue at a time. Compare the same section at instant, 100, 200, 500 and 1,000 ms lookahead. Listen for stable identity and depth before, during and after an onset.
 
 ## How the baseline works
@@ -33,9 +40,9 @@ For an existing JUCE 8.0.6 checkout, pass `-DFETCHCONTENT_SOURCE_DIR_JUCE=/path/
 | Stage | Implementation |
 | --- | --- |
 | Stereo analysis | Overlapping Hann-window STFTs, a nominal 15 ms hop, per-bin level balance, smoothed cross-spectra, magnitude-squared coherence and mid/side energy. |
-| Grouping | Seed peaks on a log-frequency/pan grid. Soft local masks assign the original stereo-bin power to nearby groups. Stereo percentiles and coherence-informed spread produce separate left and right bounds. The default frequency interval contains the middle 80% of weighted energy. |
+| Grouping | Seed local masks on a log-frequency/pan grid, reserving candidates across stereo positions and four frequency registers. Join continuous same-pan spectral regions before calculating energy percentiles. A recurring broadband treble region with directional energy can be tracked as one part per side. The inspector identifies it as a treble region. Only its measured share is removed from the remaining masks. The energy field retains bin evidence independently of the mask and display limits. Stereo percentiles and coherence-informed spread produce separate left and right bounds. The default frequency interval contains the middle 80% of weighted energy. |
 | Tracking | Associate groups with existing IDs using pan and log-frequency proximity. Smooth geometry and level, create tracks as needed, and fade unmatched tracks over 140 ms. |
-| Display | Confirm brief detections over several hops, rank sustained relative level and protect visible parts against small ranking changes. A returning sound with similar pan and register can reclaim its fading bar. The stage and inspector use time-smoothed display measurements. The CSV exporter retains the detailed analysis. |
+| Display | Use available lookahead to confirm sustained parts on their first measured frame. With insufficient lookahead, wait for evidence to arrive. Rank parts by mix level and prominence within their register, with a penalty for redundant coverage. A returning sound with similar pan and register can reclaim its fading bar. The stage and inspector share the selected display frame. The CSV exporter retains the detailed analysis. |
 | Depth | Examine envelope decay and stereo diffuseness together, look for delayed rises after a trough, track changes in LF/HF energy fractions, and measure level against a decaying mix reference. Weighted cues and a display curve control depth. The reflection and delay values are hypotheses. Intrinsic register by itself contributes no spectral distance cue on a steady new track. |
 | Lookahead | Keep a bounded queue of timestamped frames and refine the current object's reflection and delay hypotheses with evidence from the same tracked ID. Only whole future hops within the selected budget contribute. Instant mode uses the trailing analysis window and prior state. |
 
@@ -45,13 +52,13 @@ A stereo master admits multiple spatial interpretations. Coincident sources may 
 
 The core accepts one stereo hop at a time. Offline export and the desktop worker call the same implementation. File playback has separate audio and analysis readers. The audio producer fills a fixed stereo FIFO and converts sample rate only when the output device requires it. At matching rates it copies decoded stereo samples directly. The device callback consumes ready samples and clears any missing output. Analysis, disk I/O and object rendering run outside that callback.
 
-The analysis reader stays close to the playback clock, with up to 3.5 seconds of history after seeking to initialise analysis and display state. A three-second rolling display history allows live sensitivity and motion edits while paused. A small scheduling reserve supplies timestamped frames to the renderer. Lookahead changes the evidence available for a frame. Frame selection follows the output clock with the device's reported latency subtracted during playback. The bottom status line shows FFT size, lookahead, average analysis time, displayed frame age, output block size, device latency and FIFO underruns. Device latency is a driver report. Frame age and FIFO underruns do not measure physical speaker/display delay or every possible hardware xrun.
+The worker pre-analyses upcoming file audio and keeps recent history for seeking, signed trim and live display edits. Each display frame is dated at the measured time centroid of its windowed stereo energy. The player aligns it to the device’s timestamp for the first output sample, or uses the driver’s reported output latency when timestamps are unavailable. The picture advances between callbacks and follows the last buffered audio through pause and end of file. Lookahead changes how much future evidence can confirm the identity. The status line shows the timing source, selected frame age and FIFO underruns. Delays beyond the reported audio route, including a display’s presentation delay, may still need manual trim.
 
 The application targets 60 Hz rendering. Host delay compensation, AU, VST3 and live DAW input are future milestones.
 
 ## Repeatable validation
 
-The CTest executable checks mono and panned placement, mono and diffuse extent, spectral centre and interval, separate simultaneous sources, relative opacity, track identity, release into silence, all five lookahead budgets, preservation of timestamps and independent depth weights.
+The CTest executable checks mono and panned placement, mono and diffuse extent, spectral centre and interval, separate simultaneous sources, relative opacity, track identity, release into silence, all five lookahead budgets, preservation of timestamps and independent depth weights. Burst fixtures exercise onset dating across FFT sizes and sample rates. Additional checks cover broadband energy percentiles, fixed RMS calibration and stereo detail against a louder centre.
 
 Generate all 20 stereo fixtures and their manifest with Python 3 and NumPy. They cover wet/dry RMS matching, shared reflections, echoes, modulation, partial widths, register versus depth, transients and dense mixes. The room-microphone example uses a synthetic reflection sequence. The manifest records stimulus parameters, PCM gain, channel RMS and duration.
 

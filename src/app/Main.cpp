@@ -37,12 +37,31 @@ public:
 };
 class Controls final : public Component {
 public:
-    Controls(Mapping& m,stage::Config& c,stage::SceneSettings& scene,Slider& sensitivityDial,std::function<void()> apply)
+    Controls(Mapping& m,stage::Config& c,stage::SceneSettings& scene,Slider& sensitivityDial,float& trimMs,std::function<void()> apply)
         : mapping(m),cfg(c),sensitivity(sensitivityDial),reanalyse(std::move(apply)) {
+        section("Stage view");
+        choice("Depth view",{"Frequency plane","Perspective stage"},1,[this](int id) {
+            mapping.perspectiveView=id==2;
+            refreshControls();
+        });
+        slider("Depth haze",m.haze,0,1);
+        choice("Stereo energy layer",{"Off","Under bars","Energy only"},2,[this](int id){mapping.energyLayer=id-1;});
+        section("Playback sync");
+        slider("Picture advance (ms)",trimMs,-500,500,5);
+        sliders.back()->setTooltip("Positive values show the picture earlier. Negative values delay it.");
+        section("Loudness and opacity");
+        choice("Opacity reference",{"Loudest active object","Fixed RMS level"},1,[this](int id) {
+            mapping.fixedReference=id==2;
+            refreshControls();
+        });
+        slider("Reference level (dBFS)",m.referenceDbfs,-60,0,1);
+        slider("Opacity floor",m.opacityFloor,.01f,.8f);
+        slider("Dynamic range (dB)",m.dynamicRange,12,80,1);
+        slider("Opacity curve",m.opacityCurve,.25f,3);
         section("Object stability");
         slider("Hold time (s)",scene.holdSeconds,.25,2,.05);
         slider("Motion smoothing (s)",scene.motionSeconds,.04,.70,.01);
-        section("Stage view");
+        section("Perspective camera");
         slider("Camera elevation (deg)",m.elevation,8,65,1);
         slider("Floor shadow strength",m.shadowStrength,0,1);
         slider("Perspective",m.perspective,.05f,.65f);
@@ -56,15 +75,15 @@ public:
         slider("Depth curve",m.depthCurve,.25f,3);
         section("Object geometry");
         slider("Stereo extent",m.width,.25f,2);
+        choice("Bar height",{"Measured energy interval","Custom height mapping"},1,[this](int id) {
+            mapping.customHeight=id==2;
+            refreshControls();
+        });
         slider("Bandwidth scale",m.height,.1f,3);
         slider("Minimum height",m.minHeight,2,16,1);
         slider("Maximum height",m.maxHeight,16,100,1);
 
         choice("Frequency centre",{"Weighted centre","Dominant bin"},1,[this](int id){mapping.peakCentre=id==2;});
-        section("Loudness and opacity");
-        slider("Opacity floor",m.opacityFloor,.01f,.8f);
-        slider("Dynamic range (dB)",m.dynamicRange,12,80,1);
-        slider("Opacity curve",m.opacityCurve,.25f,3);
         section("Analysis");
         choice("Lookahead",{"Instant  /  0 ms","Responsive  /  100 ms","Standard  /  200 ms",
                "Extended  /  500 ms","Deep  /  1000 ms"},3,[this](int id){cfg.lookaheadMs=budgets[id-1]; reanalyse();});
@@ -72,6 +91,7 @@ public:
                [this](int id){cfg.fftSize=1<<(id+9); reanalyse();});
         slider("Energy percentiles",c.coverage,.5f,.98f,.02f,true);
         slider("Grouping scale",c.grouping,.5f,2,.05f,true);
+        refreshControls();
         setSize(265,top+8);
     }
     var preset() const {
@@ -105,7 +125,13 @@ public:
             if (!(value.isDouble() || value.isInt() || value.isInt64()) || !std::isfinite(double(value))) continue;
             v->setValue(double(value),sendNotificationSync); any=true;
         }
-        for (auto& v : choices) if (obj->hasProperty(v->getComponentID())) {
+        const bool legacyView=!obj->hasProperty("Depthview")
+            && (obj->hasProperty("Cameraelevationdeg") || obj->hasProperty("Viewingangle"));
+        for (auto& v : choices) {
+            if (legacyView && v->getComponentID()=="Depthview") v->setSelectedId(2,sendNotificationSync);
+            if (!obj->hasProperty("Barheight") && v->getComponentID()=="Barheight" && obj->hasProperty("Bandwidthscale"))
+                v->setSelectedId(mapping.height!=1 || mapping.minHeight!=5 || mapping.maxHeight!=58 ? 2 : 1,sendNotificationSync);
+            if (!obj->hasProperty(v->getComponentID())) continue;
             int id=int(obj->getProperty(v->getComponentID()));
             if (id<1 || id>v->getNumItems()) continue;
             v->setSelectedId(id,sendNotificationSync); any=true;
@@ -123,12 +149,22 @@ public:
         for (auto* child : getChildren()) child->setSize(getWidth()-10,child->getHeight());
     }
 private:
+    void refreshControls() {
+        for (auto& v : choices)
+            if (v->getComponentID()=="Stereoenergylayer") v->setEnabled(!mapping.perspectiveView);
+        for (auto& v : sliders) {
+            const auto id=v->getComponentID();
+            if (id=="Bandwidthscale" || id=="Minimumheight" || id=="Maximumheight") v->setEnabled(mapping.customHeight);
+            if (id=="Cameraelevationdeg" || id=="Floorshadowstrength" || id=="Perspective") v->setEnabled(mapping.perspectiveView);
+            if (id=="ReferenceleveldBFS") v->setEnabled(mapping.fixedReference);
+        }
+    }
     void section(String s) { sections.emplace_back(s,top); top+=31; }
     void label(String s) { labels.emplace_back(s,top); top+=17; }
     void slider(String s,float& value,double lo,double hi,double interval=.01,bool dsp=false) {
         label(s); auto v=std::make_unique<Slider>();
         v->setName(s); v->setComponentID(s.retainCharacters("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"));
-        v->setSliderStyle(Slider::LinearHorizontal); v->setTextBoxStyle(Slider::TextBoxRight,false,44,19);
+        v->setScrollWheelEnabled(false); v->setSliderStyle(Slider::LinearHorizontal); v->setTextBoxStyle(Slider::TextBoxRight,false,44,19);
         v->setRange(lo,hi,interval); v->setValue(value,dontSendNotification);
         auto* ptr=v.get();
         v->onValueChange=[this,ptr,&value,dsp]{
@@ -141,7 +177,7 @@ private:
     void choice(String name,const StringArray& options,int id,std::function<void(int)> change) {
         label(name); auto v=std::make_unique<ComboBox>(); auto* ptr=v.get();
         v->setName(name); v->setComponentID(name.removeCharacters(" "));
-        v->addItemList(options,1); v->setSelectedId(id,dontSendNotification);
+        v->setScrollWheelEnabled(false); v->addItemList(options,1); v->setSelectedId(id,dontSendNotification);
         v->onChange=[ptr,change]{change(ptr->getSelectedId());};
         v->setBounds(5,top,250,26); top+=34; addAndMakeVisible(*v); choices.push_back(std::move(v));
     }
@@ -156,7 +192,7 @@ private:
 
 class MainView final : public Component,private Timer,public FileDragAndDropTarget {
 public:
-    explicit MainView(const File& initial) : controls(stage.mapping,config,sceneSettings,sensitivity,[this]{
+    explicit MainView(const File& initial) : controls(stage.mapping,config,sceneSettings,sensitivity,trimMs,[this]{
             if (!loadingPreset) player.configure(config);
         }) {
         setLookAndFeel(&theme); setWantsKeyboardFocus(true);
@@ -173,6 +209,7 @@ public:
         selector.onChange=[this]{currentId=selector.getSelectedId();};
         selector.setName("Inspect object");
         stage.onSelect=[this](int id){currentId=id;};
+        timeline.setScrollWheelEnabled(false);
         timeline.setSliderStyle(Slider::LinearHorizontal); timeline.setTextBoxStyle(Slider::NoTextBox,false,0,0);
         timeline.setName("Playback position"); timeline.setRange(0,1,0);
         timeline.onDragStart=[this]{dragging=true;};
@@ -184,6 +221,7 @@ public:
         sensitivity.setName("Sensitivity");
         sensitivity.setTitle("Sensitivity");
         sensitivity.setTooltip("Higher sensitivity admits quieter parts and allows more bars.");
+        sensitivity.setScrollWheelEnabled(false);
         sensitivity.setSliderStyle(Slider::LinearHorizontal);
         sensitivity.setTextBoxStyle(Slider::NoTextBox,false,0,0);
         sensitivity.setRange(0,100,1);
@@ -240,10 +278,10 @@ public:
         }
         ink::text(g,"Soundstage",{66,13,185,45},29,ink::paper,Justification::centredLeft,true);
         g.setColour(ink::line); g.drawHorizontalLine(69,22,float(getWidth()-22));
-        ink::text(g,"Spatial view",view.toFloat().withHeight(39),17,ink::paper,Justification::centredLeft,true);
+        ink::text(g,stage.mapping.perspectiveView?"Perspective stage":"Frequency plane",view.toFloat().withHeight(39),17,ink::paper,Justification::centredLeft,true);
         auto dial=sensitivity.getBounds().toFloat();
         ink::text(g,"Sensitivity",{dial.getX()-77,dial.getY(),75,dial.getHeight()},13,ink::muted);
-        ink::text(g,String(stage.frame.objects.size())+" / "+String(sceneSettings.objectLimit())+" bars",view.toFloat().withHeight(39),13,ink::muted,
+        ink::text(g,energyOnly() ? "Energy only" : String(stage.frame.objects.size())+" / "+String(sceneSettings.objectLimit())+" bars",view.toFloat().withHeight(39),13,ink::muted,
                   Justification::centredRight);
         drawPanel(g,sidebar); drawPanel(g,transport);
         auto inside=sidebar.toFloat().reduced(14);
@@ -258,7 +296,7 @@ public:
                   transport.toFloat().reduced(14,0).withTrimmedTop(27),13,ink::paper,Justification::centredRight);
         auto diagnostics=r.reduced(22,0).removeFromBottom(36);
         String info=String(config.fftSize)+" FFT     "+String(config.lookaheadMs)+" ms lookahead     "
-            +String(player.analysisMs(),1)+" ms analysis     "+String(lagMs)+" ms frame age";
+            +String(player.analysisMs(),1)+" ms analysis     "+String(lagMs)+" ms frame age     "+(player.hasDeviceTimestamp()?"Device clock":"Driver latency");
         ink::text(g,info,diagnostics.withTrimmedRight(205),12,ink::muted);
         auto output=player.deviceError().isNotEmpty()?player.deviceError():
             String(player.blockSize())+" samples / "+String(player.outputLatencyMs())+" ms out     "+String(player.underruns())+" underruns";
@@ -273,14 +311,19 @@ private:
         for (auto& o : stage.frame.objects) if (o.id==currentId) return &o;
         return nullptr;
     }
+    bool energyOnly() const { return !stage.mapping.perspectiveView && stage.mapping.energyLayer==2; }
     void drawInspector(Graphics& g,Rectangle<float> area) {
+        if (energyOnly()) {
+            ink::text(g,"Stereo energy before object grouping",area.removeFromTop(30),14,ink::muted);
+            return;
+        }
         auto* o=selected();
         if (!o) {ink::text(g,"No object at this position",area.removeFromTop(30),14,ink::muted); return;}
         auto headline=area.removeFromTop(40);
         g.setColour(ink::colour(o->id)); g.fillRoundedRectangle(headline.getX(),headline.getCentreY()-4,22,8,3);
         ink::text(g,ink::frequency(o->centreHz),headline.withTrimmedLeft(33),23,ink::paper,Justification::centredLeft,true);
         auto row=[&](String label,String val) {
-            auto rr=area.removeFromTop(std::min(23.f,sidebar.getHeight()/22.f));
+            auto rr=area.removeFromTop(std::min(23.f,(sidebar.getHeight()-205.f)/13.f));
             ink::text(g,label,rr,13,ink::muted);
             ink::text(g,val,rr,13,ink::paper,Justification::centredRight);
         };
@@ -289,10 +332,12 @@ private:
             area.removeFromTop(4); ink::text(g,name,area.removeFromTop(21),12,ink::mint,Justification::centredLeft,true);
         };
         auto pan=[](float x){return String(int(std::round(std::abs(x)*100)))+(std::abs(x)<.005?" C":x<0?" L":" R");};
+        row("Stereo balance",pan(o->pan));
         row("Stereo bounds",pan(o->left)+"  /  "+pan(o->right));
-        row("Spectral interval",ink::frequency(o->lowHz)+" - "+ink::frequency(o->highHz));
-        row("Relative level",String(o->relativeDb,1)+" dB");
-        row("Tracking",o->releasing?"Releasing":"Active");
+        row("Middle "+String(roundToInt(config.coverage*100))+"% energy",ink::frequency(o->lowHz)+" - "+ink::frequency(o->highHz));
+        row("RMS level",o->rmsDbfs<=-120 ? String::fromUTF8("−∞") : String(o->rmsDbfs,1)+" dBFS");
+        row("Relative to loudest",o->belowLoudestDb<=-120 ? String::fromUTF8("—") : String(o->belowLoudestDb,1)+" dB");
+        row("Tracking",o->releasing?"Held":o->trebleSide?"Treble region":"Active");
         section("DEPTH ESTIMATE");
         row("Near 0  /  far 1",String(stage.mappedDepth(*o),2));
         row("Reflection share",String(roundToInt(100*o->reflectedPower/std::max(1e-12f,o->directPower+o->reflectedPower)))+"%");
@@ -312,13 +357,13 @@ private:
         const auto previousSample=stage.frame.sample;
         const auto previousCount=stage.frame.objects.size();
         const int previousSelection=stage.selection;
-        player.pollDevice(); stage.frame=player.scene(sceneSettings);
+        player.pollDevice(); stage.sensitivity=sceneSettings.sensitivity; stage.frame=player.scene(sceneSettings,trimMs);
         if (!selected() && !stage.frame.objects.empty()) {
             auto best=std::max_element(stage.frame.objects.begin(),stage.frame.objects.end(),
                 [](const auto& a,const auto& b){return a.relativeDb<b.relativeDb;});
             currentId=best->id;
         }
-        stage.selection=currentId;
+        stage.selection=currentId; selector.setEnabled(!energyOnly());
         if (!selector.isPopupActive()) {
             std::vector<int> ids;
             for (auto& o : stage.frame.objects) ids.push_back(o.id);
@@ -331,7 +376,7 @@ private:
         play.setButtonText(player.playing()?"Pause":"Play");
         play.setEnabled(player.duration()>0 && player.deviceError().isEmpty());
         if (!dragging && player.duration()>0) timeline.setValue(player.position()/player.duration(),dontSendNotification);
-        lagMs=player.sampleRate()>0?roundToInt(1000*(player.audiblePosition()-stage.frame.sample/player.sampleRate())):0;
+        lagMs=roundToInt(player.frameAgeMs());
         const auto playing=player.playing();
         const auto timeTick=int(player.position()*10);
         const bool geometryChanged=previousSample!=stage.frame.sample || previousCount!=stage.frame.objects.size()
@@ -358,7 +403,7 @@ private:
     }
     void choose(bool preset,bool write) {
         chooser=std::make_unique<FileChooser>(write?"Save experimental preset":preset?"Open experimental preset":"Open stereo audio",
-                    File{},preset?"*.json":"*.wav;*.wave;*.aif;*.aiff;*.aifc");
+                    File{},preset?"*.json":"*.wav;*.wave;*.aif;*.aiff;*.aifc;*.mp3");
         int mode=write ? FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting : FileBrowserComponent::openMode;
         chooser->launchAsync(mode | FileBrowserComponent::canSelectFiles,[safe=Component::SafePointer<MainView>(this),preset,write](const FileChooser& fc) {
             if (!safe) return;
@@ -376,6 +421,7 @@ private:
     stage::Config config;
     stage::SceneSettings sceneSettings, lastSceneSettings;
     Slider sensitivity;
+    float trimMs{};
     Controls controls; Viewport viewport;
     TextButton open{"Open file..."},play{"Play"},restart{"Restart"},tab{"Controls"},save{"Save..."},recall{"Load..."},reset{"Reset"},
                reference{"Reference mix"};
@@ -404,7 +450,7 @@ public:
 class App final : public JUCEApplication {
 public:
     const String getApplicationName() override {return "Soundstage";}
-    const String getApplicationVersion() override {return "0.2.0";}
+    const String getApplicationVersion() override {return "0.3.0";}
     void initialise(const String&) override {
         auto args=getCommandLineParameterArray();
         window=std::make_unique<Window>(args.isEmpty()?File{}:File::getCurrentWorkingDirectory().getChildFile(args[0]));

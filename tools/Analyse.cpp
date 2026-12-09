@@ -18,7 +18,7 @@ int main(int argc,char** argv) {
         auto hop=analyser.hop(); juce::AudioBuffer<float> input(2,hop);
         auto total=reader->lengthInSamples;
         std::cout<<"sample,time_s,id,left,right,pan,centre_hz,low_hz,high_hz,level_db,relative_db,coherence,side_fraction,"
-                     "direct_power,reflected_power,delay_evidence,lf_fraction,hf_fraction,lf_loss,hf_loss,depth,confidence,releasing\n";
+                     "direct_power,reflected_power,delay_evidence,lf_fraction,hf_fraction,lf_loss,hf_loss,depth,confidence,releasing,rms_dbfs,below_loudest_db\n";
         double ms=0; int processed=0, emitted=0;
         for (juce::int64 cursor=0;cursor<total+hop+reader->sampleRate*c.lookaheadMs*.001;cursor+=hop) {
             input.clear();
@@ -34,7 +34,7 @@ int main(int argc,char** argv) {
                     <<','<<o.pan<<','<<o.centreHz<<','<<o.lowHz<<','<<o.highHz<<','<<o.levelDb<<','<<o.relativeDb
                     <<','<<o.coherence<<','<<o.sideFraction<<','<<o.directPower<<','<<o.reflectedPower<<','<<o.delayedEvidence
                     <<','<<o.lowFraction<<','<<o.highFraction<<','<<o.lowLoss<<','<<o.highLoss<<','<<stage::depth(o,{})
-                    <<','<<o.confidence<<','<<o.releasing<<'\n';
+                    <<','<<o.confidence<<','<<o.releasing<<','<<o.rmsDbfs<<','<<o.belowLoudestDb<<'\n';
             }
         }
         std::cerr<<emitted<<" frames; "<<ms/processed<<" ms DSP/hop; "<<1000*hop/reader->sampleRate<<" ms hop\n";

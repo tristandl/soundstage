@@ -1,4 +1,5 @@
 #include "Playback.h"
+#include "../core/PlaybackTiming.h"
 #include <BinaryData.h>
 #include <chrono>
 #include <cmath>
@@ -27,7 +28,7 @@ void Playback::reference() {
 }
 juce::String Playback::load(Factory factory, juce::String title, bool isDemo) {
     auto reader = factory();
-    if (!reader) return "Could not decode this file. Choose a stereo WAV or AIFF.";
+    if (!reader) return "Could not decode this file. Choose a stereo WAV, AIFF or MP3.";
     if (reader->numChannels != 2) return "This analyser needs a two-channel stereo file.";
     if (reader->lengthInSamples < 1 || !std::isfinite(reader->sampleRate)
         || reader->sampleRate < 1000 || reader->sampleRate > 768000)
@@ -58,14 +59,16 @@ int Playback::outputLatencyMs() const {
 }
 double Playback::position() const { return std::min(duration(), origin + consumed.load()/streamRate); }
 double Playback::audiblePosition() const {
-    auto written = consumed.load();
-    auto offset = running && outputAvailable ? latency.load() : 0;
-    return std::min(duration(), origin + std::max<juce::int64>(0,written - offset)/streamRate);
+    const double now=juce::Time::getMillisecondCounterHiRes()*.001;
+    const auto seconds=stage::audibleStreamSeconds(now,outputEpoch.load(),streamRate,
+                                                  resumeSample.load(),consumed.load());
+    return std::min(duration(),origin+seconds);
 }
 void Playback::toggle() {
     if (!createReader || !outputAvailable) return;
     if (running) { running = false; return; }
     if (consumed >= streamLength) seek(0);
+    resumeSample = consumed.load();
     running = true;
 }
 void Playback::seek(double seconds) {
@@ -84,6 +87,8 @@ void Playback::startAudio(double seconds, bool resume) {
     auto first = std::clamp<juce::int64>(std::llround(seconds*fileRate),0,fileLength);
     origin = first/fileRate;
     streamLength = std::llround((fileLength-first)*streamRate/fileRate);
+    outputEpoch = std::numeric_limits<double>::quiet_NaN();
+    timestamped = false; resumeSample = 0;
     fifo.reset(); consumed = 0; primed = false; shortReads = 0;
     auto reader = createReader();
     if (!reader) { deviceMessage = "The audio file is no longer readable"; return; }
@@ -118,7 +123,7 @@ void Playback::startAudio(double seconds, bool resume) {
     running = resume && outputAvailable;
 }
 void Playback::audioDeviceIOCallbackWithContext(const float* const*,int,float* const* out,int outputs,
-                                                int count,const juce::AudioIODeviceCallbackContext&) {
+                                                int count,const juce::AudioIODeviceCallbackContext& context) {
     for (int ch=0; ch<outputs; ++ch) if (out[ch]) juce::FloatVectorOperations::clear(out[ch],count);
     if (!running || !primed || !outputAvailable || hardwareRate != streamRate) return;
     int a,n,b,m;
@@ -126,6 +131,15 @@ void Playback::audioDeviceIOCallbackWithContext(const float* const*,int,float* c
     for (int ch=0; ch<std::min(2,outputs); ++ch) if (out[ch]) {
         juce::FloatVectorOperations::copy(out[ch],ring.getReadPointer(ch,a),n);
         if (m) juce::FloatVectorOperations::copy(out[ch]+n,ring.getReadPointer(ch,b),m);
+    }
+    if (n+m>0) {
+        const double now=juce::Time::getMillisecondCounterHiRes()*.001;
+        const double host=context.hostTimeNs ? double(*context.hostTimeNs)*1e-9 : 0.0;
+        const bool valid=stage::validOutputTime(now,host);
+        // Both routes anchor the first sample of this block to its playback time.
+        const double firstAt=valid ? host : now+latency.load()/streamRate;
+        outputEpoch=firstAt-consumed.load()/streamRate;
+        timestamped=valid;
     }
     fifo.finishedRead(n+m);
     if (consumed.fetch_add(n+m) + n+m >= streamLength) running = false;
@@ -138,8 +152,8 @@ void Playback::configure(stage::Config c) {
 void Playback::startAnalysis(double seconds) {
     analysisWorker.stop();
     { std::lock_guard lock(frameMutex); frames.clear(); sceneResetPending = false; }
-    displayed = {};
-    recent.clear();
+    rendered.clear();
+    recent.clear(); sceneAge=0;
     displayScene = stage::DisplayScene(sceneSettings);
     viewStart = std::llround(seconds*fileRate);
     costMs = 0;
@@ -155,12 +169,14 @@ void Playback::startAnalysis(double seconds) {
         };
         juce::int64 cursor = warmupStart(target);
         auto engine = std::make_unique<stage::Analyser>(fileRate,cfg,cursor);
+        bool queuedEnd=false;
         juce::AudioBuffer<float> buf(2,hop);
         while (!cancelled.load()) {
             juce::int64 clock = std::llround(audiblePosition()*fileRate);
             if (cursor < clock - fileRate && cursor > target) {
                 // Overloaded worker. Discard stale analysis, preserve uninterrupted audio.
                 target = clock;
+                queuedEnd=false;
                 cursor = warmupStart(target);
                 {
                     std::lock_guard lock(frameMutex);
@@ -170,8 +186,8 @@ void Playback::startAnalysis(double seconds) {
                 }
                 engine = std::make_unique<stage::Analyser>(fileRate,cfg,cursor);
             }
-            auto latest = std::min<double>(fileLength + hop, clock + 0.12*fileRate)
-                        + cfg.lookaheadMs * .001 * fileRate + hop;
+            auto latest = std::min<double>(fileLength,clock+.62*fileRate)
+                        + cfg.fftSize + cfg.lookaheadMs*.001*fileRate + 2*hop;
             if (cursor > latest) { std::this_thread::sleep_for(3ms); continue; }
             auto start = std::chrono::steady_clock::now();
             buf.clear();
@@ -181,7 +197,11 @@ void Playback::startAnalysis(double seconds) {
             if (count) reader->read(&buf,offset,count,first,true,true);
             auto f = engine->push(buf.getReadPointer(0),buf.getReadPointer(1));
             cursor += hop;
-            if (f && f->sample >= 0 && f->sample <= fileLength) {
+            if (f && f->energySample >= 0 && !queuedEnd) {
+                // Associate the scene with the measured acoustic energy inside
+                // the Hann window. The engine's export retains window-end time.
+                f->sample=std::min<std::int64_t>(f->energySample,fileLength);
+                queuedEnd=f->sample==fileLength;
                 std::lock_guard lock(frameMutex);
                 frames.push_back(std::move(*f));
                 while (frames.back().sample-frames.front().sample > (historySeconds+1)*fileRate) frames.pop_front();
@@ -191,8 +211,8 @@ void Playback::startAnalysis(double seconds) {
         }
     });
 }
-stage::Frame Playback::scene(const stage::SceneSettings& settings) {
-    auto now = std::llround(audiblePosition()*fileRate);
+stage::Frame Playback::scene(const stage::SceneSettings& settings,double trimMs) {
+    const auto target=std::llround(stage::pictureTime(audiblePosition(),trimMs,duration())*fileRate);
     std::deque<stage::Frame> ready;
     juce::int64 firstVisible;
     bool reset;
@@ -200,25 +220,29 @@ stage::Frame Playback::scene(const stage::SceneSettings& settings) {
         std::lock_guard lock(frameMutex);
         firstVisible = viewStart;
         reset = std::exchange(sceneResetPending,false);
-        while (!frames.empty() && frames.front().sample <= now) {
-            ready.push_back(std::move(frames.front()));
-            frames.pop_front();
-        }
+        ready.swap(frames);
     }
-    if (reset) {
-        recent.clear();
-        displayed = {};
-    }
+    if (reset) recent.clear();
     if (reset || settings != sceneSettings) {
-        sceneSettings = settings;
-        displayScene = stage::DisplayScene(settings);
-        for (const auto& frame : recent) displayed = displayScene.advance(frame,fileRate);
+        sceneSettings=settings;
+        displayScene=stage::DisplayScene(settings);
+        rendered.clear();
+        for (const auto& frame : recent) rendered.push_back(displayScene.advance(frame,fileRate));
     }
     for (auto& frame : ready) {
-        displayed = displayScene.advance(frame,fileRate);
+        if (!recent.empty() && frame.sample<=recent.back().sample) continue;
+        rendered.push_back(displayScene.advance(frame,fileRate));
         recent.push_back(std::move(frame));
     }
-    while (!recent.empty() && recent.back().sample-recent.front().sample > historySeconds*fileRate)
-        recent.pop_front();
-    return displayed.sample >= firstVisible ? displayed : stage::Frame{};
+    while (!recent.empty() && recent.back().sample-recent.front().sample>(historySeconds+1)*fileRate) {
+        recent.pop_front(); rendered.pop_front();
+    }
+    sceneAge=0;
+    if (rendered.empty() || rendered.back().sample<firstVisible) return {};
+    auto next=std::upper_bound(rendered.begin(),rendered.end(),target,
+        [](auto sample,const auto& frame){return sample<frame.sample;});
+    if (next==rendered.begin()) return {};
+    const auto& result=*std::prev(next);
+    sceneAge=1000.0*(target-result.sample)/fileRate;
+    return result;
 }
