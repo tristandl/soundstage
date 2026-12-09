@@ -30,6 +30,7 @@ struct Frame {
 struct DepthWeights {
     float reflection = 0.65f, delay = 0.20f, level = 0.20f;
     float lowLoss = 0.15f, highLoss = 0.15f;
+    bool operator==(const DepthWeights&) const = default;
 };
 
 float depth(const Object&, const DepthWeights&);

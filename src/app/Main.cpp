@@ -161,7 +161,7 @@ public:
         updateTab(); setSize(1120,710);
         if (initial.existsAsFile()) { if (auto error=player.open(initial); error.isNotEmpty()) showError(error); }
         else player.reference();
-        startTimerHz(60);
+        startTimerHz(15);
     }
     ~MainView() override { stopTimer(); setLookAndFeel(nullptr); }
     bool keyPressed(const KeyPress& key) override {
@@ -269,6 +269,9 @@ private:
         for (auto* b : {&save,&recall,&reset}) b->setVisible(settings);
     }
     void timerCallback() override {
+        const auto previousSample=stage.frame.sample;
+        const auto previousCount=stage.frame.objects.size();
+        const int previousSelection=stage.selection;
         player.pollDevice(); stage.frame=player.scene();
         if (!selected() && !stage.frame.objects.empty()) {
             auto best=std::max_element(stage.frame.objects.begin(),stage.frame.objects.end(),
@@ -289,7 +292,18 @@ private:
         play.setEnabled(player.duration()>0 && player.deviceError().isEmpty());
         if (!dragging && player.duration()>0) timeline.setValue(player.position()/player.duration(),dontSendNotification);
         lagMs=player.sampleRate()>0?roundToInt(1000*(player.audiblePosition()-stage.frame.sample/player.sampleRate())):0;
-        repaint();
+        const auto playing=player.playing();
+        const auto timeTick=int(player.position()*10);
+        const bool geometryChanged=previousSample!=stage.frame.sample || previousCount!=stage.frame.objects.size()
+            || previousSelection!=stage.selection || lastMapping!=stage.mapping;
+        const bool statusChanged=playing!=lastPlaying || timeTick!=lastTimeTick || player.title()!=lastTitle
+            || player.deviceError()!=lastDeviceError || config.lookaheadMs!=lastLookahead || config.fftSize!=lastFft;
+        if (statusChanged || (geometryChanged && !playing)) repaint();
+        else if (geometryChanged) stage.repaint();
+        if (playing!=lastPlaying) startTimerHz(playing ? 60 : 15);
+        lastPlaying=playing; lastTimeTick=timeTick; lastMapping=stage.mapping;
+        lastTitle=player.title(); lastDeviceError=player.deviceError();
+        lastLookahead=config.lookaheadMs; lastFft=config.fftSize;
     }
     void applyPreset(const var& value) {
         loadingPreset=true; bool ok=controls.restore(value); loadingPreset=false;
@@ -326,7 +340,10 @@ private:
     Slider timeline; ComboBox selector;
     Rectangle<int> sidebar,view,transport;
     bool dragging{},settings{},loadingPreset{};
-    int currentId{},lagMs{};
+    int currentId{},lagMs{},lastTimeTick{-1},lastLookahead{-1},lastFft{-1};
+    bool lastPlaying{};
+    Mapping lastMapping;
+    String lastTitle,lastDeviceError;
     std::vector<int> listed;
     var defaults;
     std::unique_ptr<FileChooser> chooser;

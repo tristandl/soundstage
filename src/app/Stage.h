@@ -18,6 +18,7 @@ struct Mapping {
     float minHeight = 5, maxHeight = 58, perspective = .34f, angle = .55f;
     float opacityFloor = .16f, dynamicRange = 42, opacityCurve = 1.0f;
     bool peakCentre{};
+    bool operator==(const Mapping&) const = default;
 };
 class Stage final : public juce::Component {
 public:
