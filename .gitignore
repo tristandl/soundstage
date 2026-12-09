@@ -1,0 +1,5 @@
+/build*/
+/fixtures/
+/dist/
+.DS_Store
+__pycache__/

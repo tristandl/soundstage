@@ -1,0 +1,358 @@
+#include "Playback.h"
+#include "Stage.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+namespace {
+using namespace juce;
+String timecode(double seconds) {
+    auto ticks=std::max(0,int(std::floor(seconds*10)));
+    return String(ticks/600)+":"+String((ticks/10)%60).paddedLeft('0',2)+"."+String(ticks%10);
+}
+
+class Theme final : public LookAndFeel_V4 {
+public:
+    Theme() {
+        setColour(ResizableWindow::backgroundColourId,ink::background);
+        setColour(TextButton::buttonColourId,Colour(0xff24333c));
+        setColour(TextButton::textColourOffId,ink::paper);
+        setColour(ComboBox::backgroundColourId,ink::panel);
+        setColour(ComboBox::outlineColourId,ink::line);
+        setColour(Slider::thumbColourId,ink::mint);
+        setColour(Slider::trackColourId,ink::mint);
+        setColour(Slider::backgroundColourId,ink::line);
+        setColour(Slider::textBoxOutlineColourId,Colours::transparentBlack);
+        setColour(PopupMenu::backgroundColourId,ink::panel);
+        setColour(PopupMenu::textColourId,ink::paper);
+        setColour(PopupMenu::highlightedBackgroundColourId,Colour(0xff395157));
+        setColour(ScrollBar::thumbColourId,ink::line);
+    }
+    void drawButtonBackground(Graphics& g,Button& b,const Colour& c,bool over,bool down) override {
+        auto r=b.getLocalBounds().toFloat().reduced(.5f);
+        g.setColour(down?c.brighter(.22f):over?c.brighter(.10f):c);
+        g.fillRoundedRectangle(r,5);
+        g.setColour(ink::line); g.drawRoundedRectangle(r,5,1);
+    }
+};
+class Controls final : public Component {
+public:
+    Controls(Mapping& m,stage::Config& c,std::function<void()> apply) : mapping(m),cfg(c),reanalyse(std::move(apply)) {
+        section("Depth cues");
+        slider("Reflected energy",m.weights.reflection,0,2);
+        slider("Delayed energy",m.weights.delay,0,2);
+        slider("Relative level",m.weights.level,0,2);
+        slider("Low-frequency loss",m.weights.lowLoss,0,2);
+        slider("High-frequency loss",m.weights.highLoss,0,2);
+        slider("Depth range",m.depthRange,.1f,3);
+        slider("Depth curve",m.depthCurve,.25f,3);
+        section("Object geometry");
+        slider("Stereo extent",m.width,.25f,2);
+        slider("Bandwidth scale",m.height,.1f,3);
+        slider("Minimum height",m.minHeight,2,16,1);
+        slider("Maximum height",m.maxHeight,16,100,1);
+        slider("Perspective",m.perspective,.05f,.65f);
+        slider("Viewing angle",m.angle,.1f,1.5f);
+        choice("Frequency centre",{"Weighted centre","Dominant bin"},1,[this](int id){mapping.peakCentre=id==2;});
+        section("Loudness and opacity");
+        slider("Opacity floor",m.opacityFloor,.01f,.8f);
+        slider("Dynamic range (dB)",m.dynamicRange,12,80,1);
+        slider("Opacity curve",m.opacityCurve,.25f,3);
+        section("Analysis");
+        choice("Lookahead",{"Instant  /  0 ms","Responsive  /  100 ms","Standard  /  200 ms",
+               "Extended  /  500 ms","Deep  /  1000 ms"},3,[this](int id){cfg.lookaheadMs=budgets[id-1]; reanalyse();});
+        choice("FFT window",{"1024 samples","2048 samples","4096 samples"},2,
+               [this](int id){cfg.fftSize=1<<(id+9); reanalyse();});
+        slider("Energy percentiles",c.coverage,.5f,.98f,.02f,true);
+        slider("Grouping scale",c.grouping,.5f,2,.05f,true);
+        setSize(265,top+8);
+    }
+    var preset() const {
+        auto* obj=new DynamicObject;
+        for (auto& v : sliders) obj->setProperty(v->getComponentID(),v->getValue());
+        for (auto& v : choices) obj->setProperty(v->getComponentID(),v->getSelectedId());
+        return var(obj);
+    }
+    bool restore(const var& data) {
+        auto* obj=data.getDynamicObject();
+        if (!obj) return false;
+        bool any=false;
+        for (auto& v : sliders) if (obj->hasProperty(v->getComponentID())) {
+            auto value=obj->getProperty(v->getComponentID());
+            if (!(value.isDouble() || value.isInt() || value.isInt64()) || !std::isfinite(double(value))) continue;
+            v->setValue(double(value),sendNotificationSync); any=true;
+        }
+        for (auto& v : choices) if (obj->hasProperty(v->getComponentID())) {
+            int id=int(obj->getProperty(v->getComponentID()));
+            if (id<1 || id>v->getNumItems()) continue;
+            v->setSelectedId(id,sendNotificationSync); any=true;
+        }
+        if (any) reanalyse();
+        return any;
+    }
+    void paint(Graphics& g) override {
+        for (auto& [name,y] : sections)
+            ink::text(g,name,{5,float(y),float(getWidth()-10),26},15,ink::mint,Justification::centredLeft,true);
+        for (auto& [name,y] : labels)
+            ink::text(g,name,{5,float(y),float(getWidth()-10),18},13,ink::paper);
+    }
+    void resized() override {
+        for (auto* child : getChildren()) child->setSize(getWidth()-10,child->getHeight());
+    }
+private:
+    void section(String s) { sections.emplace_back(s,top); top+=31; }
+    void label(String s) { labels.emplace_back(s,top); top+=17; }
+    void slider(String s,float& value,double lo,double hi,double interval=.01,bool dsp=false) {
+        label(s); auto v=std::make_unique<Slider>();
+        v->setName(s); v->setComponentID(s.retainCharacters("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+        v->setSliderStyle(Slider::LinearHorizontal); v->setTextBoxStyle(Slider::TextBoxRight,false,44,19);
+        v->setRange(lo,hi,interval); v->setValue(value,dontSendNotification);
+        auto* ptr=v.get();
+        v->onValueChange=[this,ptr,&value,dsp]{
+            value=float(ptr->getValue());
+            if (dsp && !ptr->isMouseButtonDown(true)) reanalyse();
+        };
+        if (dsp) v->onDragEnd=reanalyse;
+        v->setBounds(5,top,250,23); top+=31; addAndMakeVisible(*v); sliders.push_back(std::move(v));
+    }
+    void choice(String name,const StringArray& options,int id,std::function<void(int)> change) {
+        label(name); auto v=std::make_unique<ComboBox>(); auto* ptr=v.get();
+        v->setName(name); v->setComponentID(name.removeCharacters(" "));
+        v->addItemList(options,1); v->setSelectedId(id,dontSendNotification);
+        v->onChange=[ptr,change]{change(ptr->getSelectedId());};
+        v->setBounds(5,top,250,26); top+=34; addAndMakeVisible(*v); choices.push_back(std::move(v));
+    }
+    const std::array<int,5> budgets{0,100,200,500,1000};
+    Mapping& mapping; stage::Config& cfg;
+    std::function<void()> reanalyse;
+    int top=2;
+    std::vector<std::unique_ptr<Slider>> sliders;
+    std::vector<std::unique_ptr<ComboBox>> choices;
+    std::vector<std::pair<String,int>> sections,labels;
+};
+
+class MainView final : public Component,private Timer,public FileDragAndDropTarget {
+public:
+    explicit MainView(const File& initial) : controls(stage.mapping,config,[this]{
+            if (!loadingPreset) player.configure(config);
+        }) {
+        setLookAndFeel(&theme); setWantsKeyboardFocus(true);
+        for (auto* b : std::array<TextButton*,8>{&open,&play,&restart,&tab,&save,&recall,&reset,&reference})
+            addAndMakeVisible(*b);
+        addAndMakeVisible(stage); addAndMakeVisible(timeline); addAndMakeVisible(selector);
+        addAndMakeVisible(viewport); viewport.setViewedComponent(&controls,false);
+        viewport.setScrollBarsShown(true,false); viewport.setScrollBarThickness(6);
+        open.onClick=[this]{choose(false,false);}; reference.onClick=[this]{player.reference(); currentId=0;};
+        play.onClick=[this]{player.toggle();}; restart.onClick=[this]{player.seek(0);};
+        tab.onClick=[this]{settings=!settings; updateTab(); resized(); repaint();};
+        save.onClick=[this]{choose(true,true);}; recall.onClick=[this]{choose(true,false);};
+        reset.onClick=[this]{applyPreset(defaults);};
+        selector.onChange=[this]{currentId=selector.getSelectedId();};
+        selector.setName("Inspect object");
+        stage.onSelect=[this](int id){currentId=id;};
+        timeline.setSliderStyle(Slider::LinearHorizontal); timeline.setTextBoxStyle(Slider::NoTextBox,false,0,0);
+        timeline.setName("Playback position"); timeline.setRange(0,1,0);
+        timeline.onDragStart=[this]{dragging=true;};
+        timeline.onDragEnd=[this]{dragging=false; player.seek(player.duration()*timeline.getValue());};
+        timeline.onValueChange=[this]{if (!dragging) player.seek(player.duration()*timeline.getValue());};
+        play.setColour(TextButton::buttonColourId,ink::mint);
+        play.setColour(TextButton::textColourOffId,ink::background);
+        defaults=controls.preset();
+        updateTab(); setSize(1120,710);
+        if (initial.existsAsFile()) { if (auto error=player.open(initial); error.isNotEmpty()) showError(error); }
+        else player.reference();
+        startTimerHz(60);
+    }
+    ~MainView() override { stopTimer(); setLookAndFeel(nullptr); }
+    bool keyPressed(const KeyPress& key) override {
+        if (key.getKeyCode()==KeyPress::spaceKey) {player.toggle(); return true;}
+        if (key.getKeyCode()==KeyPress::homeKey) {player.seek(0); return true;}
+        if (key.getModifiers().isCommandDown() && key.getTextCharacter()=='o') {choose(false,false); return true;}
+        return false;
+    }
+    bool isInterestedInFileDrag(const StringArray& files) override {return files.size()==1;}
+    void filesDropped(const StringArray& files,int,int) override {if (!files.isEmpty()) loadAudio(File(files[0]));}
+    void resized() override {
+        auto r=getLocalBounds().reduced(22,0); auto head=r.removeFromTop(72);
+        open.setBounds(head.removeFromRight(92).withSizeKeepingCentre(92,34));
+        head.removeFromRight(8); reference.setBounds(head.removeFromRight(115).withSizeKeepingCentre(115,34));
+        r.removeFromBottom(37); transport=r.removeFromBottom(84); r.removeFromBottom(12);
+        sidebar=r.removeFromRight(std::clamp(int(.28f*getWidth()),252,320)); r.removeFromRight(12);
+        view=r; stage.setBounds(view.withTrimmedTop(41)); auto side=sidebar.reduced(14);
+        auto row=side.removeFromTop(29); tab.setBounds(row.removeFromRight(82)); side.removeFromTop(13);
+        selector.setBounds(side.removeFromTop(29));
+        auto full=sidebar.reduced(12).withTrimmedTop(45);
+        auto foot=full.removeFromBottom(29);
+        int buttonWidth=(foot.getWidth()-10)/3;
+        save.setBounds(foot.removeFromLeft(buttonWidth)); foot.removeFromLeft(5);
+        recall.setBounds(foot.removeFromLeft(buttonWidth)); foot.removeFromLeft(5); reset.setBounds(foot);
+        viewport.setBounds(full.withTrimmedBottom(5)); controls.setSize(full.getWidth()-8,controls.getHeight());
+        auto bar=transport.reduced(14,0); bar.removeFromTop(33); bar.removeFromBottom(10);
+        play.setBounds(bar.removeFromLeft(64)); bar.removeFromLeft(6); restart.setBounds(bar.removeFromLeft(69));
+        bar.removeFromLeft(10); bar.removeFromRight(122); timeline.setBounds(bar);
+    }
+    void paint(Graphics& g) override {
+        g.fillAll(ink::background);
+        auto r=getLocalBounds().toFloat();
+        auto badge=Rectangle<float>(23,21,32,30);
+        g.setColour(ink::mint);
+        for (int i=0;i<4;++i) {
+            float x=badge.getX()+i*7, hh=std::array<float,4>{12,23,17,9}[i];
+            g.fillRoundedRectangle(x,badge.getCentreY()-hh/2,4,hh,2);
+        }
+        ink::text(g,"Soundstage",{66,13,185,45},29,ink::paper,Justification::centredLeft,true);
+        g.setColour(ink::line); g.drawHorizontalLine(69,22,float(getWidth()-22));
+        ink::text(g,"Spatial view",view.toFloat().withHeight(39),17,ink::paper,Justification::centredLeft,true);
+        ink::text(g,String(stage.frame.objects.size())+" objects",view.toFloat().withHeight(39),13,ink::muted,
+                  Justification::centredRight);
+        drawPanel(g,sidebar); drawPanel(g,transport);
+        auto inside=sidebar.toFloat().reduced(14);
+        ink::text(g,settings?"Controls":"Inspector",inside.removeFromTop(29),17,ink::paper,Justification::centredLeft,true);
+        if (!settings) drawInspector(g,inside.withTrimmedTop(54));
+        auto top=transport.toFloat().reduced(15,0).removeFromTop(35);
+        ink::text(g,player.title().isEmpty()?"Open a stereo file":player.title(),top.withTrimmedRight(140),16,ink::paper,
+                  Justification::centredLeft,true);
+        ink::text(g,player.isReference()?"Synthetic stereo fixture":String(player.sampleRate()/1000,1)+" kHz stereo",
+                  top,12,ink::muted,Justification::centredRight);
+        ink::text(g,timecode(dragging ? timeline.getValue()*player.duration() : player.position())+"  /  "+timecode(player.duration()),
+                  transport.toFloat().reduced(14,0).withTrimmedTop(27),13,ink::paper,Justification::centredRight);
+        auto diagnostics=r.reduced(22,0).removeFromBottom(36);
+        String info=String(config.fftSize)+" FFT     "+String(config.lookaheadMs)+" ms lookahead     "
+            +String(player.analysisMs(),1)+" ms analysis     "+String(lagMs)+" ms frame age";
+        ink::text(g,info,diagnostics.withTrimmedRight(205),12,ink::muted);
+        auto output=player.deviceError().isNotEmpty()?player.deviceError():
+            String(player.blockSize())+" samples / "+String(player.outputLatencyMs())+" ms out     "+String(player.underruns())+" underruns";
+        ink::text(g,output,diagnostics,12,ink::muted,Justification::centredRight);
+    }
+private:
+    static void drawPanel(Graphics& g,Rectangle<int> r) {
+        g.setColour(ink::panel); g.fillRoundedRectangle(r.toFloat(),8);
+        g.setColour(ink::line); g.drawRoundedRectangle(r.toFloat().reduced(.5f),8,1);
+    }
+    const stage::Object* selected() const {
+        for (auto& o : stage.frame.objects) if (o.id==currentId) return &o;
+        return nullptr;
+    }
+    void drawInspector(Graphics& g,Rectangle<float> area) {
+        auto* o=selected();
+        if (!o) {ink::text(g,"No object at this position",area.removeFromTop(30),14,ink::muted); return;}
+        auto headline=area.removeFromTop(40);
+        g.setColour(ink::colour(o->id)); g.fillRoundedRectangle(headline.getX(),headline.getCentreY()-4,22,8,3);
+        ink::text(g,ink::frequency(o->centreHz),headline.withTrimmedLeft(33),23,ink::paper,Justification::centredLeft,true);
+        auto row=[&](String label,String val) {
+            auto rr=area.removeFromTop(std::min(23.f,sidebar.getHeight()/22.f));
+            ink::text(g,label,rr,13,ink::muted);
+            ink::text(g,val,rr,13,ink::paper,Justification::centredRight);
+        };
+        auto section=[&](String name) {
+            area.removeFromTop(7); g.setColour(ink::line); g.drawLine(area.getX(),area.getY(),area.getRight(),area.getY());
+            area.removeFromTop(4); ink::text(g,name,area.removeFromTop(21),12,ink::mint,Justification::centredLeft,true);
+        };
+        auto pan=[](float x){return String(int(std::round(std::abs(x)*100)))+(std::abs(x)<.005?" C":x<0?" L":" R");};
+        row("Stereo bounds",pan(o->left)+"  /  "+pan(o->right));
+        row("Spectral interval",ink::frequency(o->lowHz)+" - "+ink::frequency(o->highHz));
+        row("Relative level",String(o->relativeDb,1)+" dB");
+        row("Tracking",o->releasing?"Releasing":"Active");
+        section("DEPTH ESTIMATE");
+        row("Near 0  /  far 1",String(stage.mappedDepth(*o),2));
+        row("Reflection share",String(roundToInt(100*o->reflectedPower/std::max(1e-12f,o->directPower+o->reflectedPower)))+"%");
+        row("Delay evidence",String(o->delayedEvidence,2));
+        row("LF / HF loss",String(o->lowLoss,2)+"  /  "+String(o->highLoss,2));
+        section("STEREO EVIDENCE");
+        row("Coherence",String(o->coherence,2));
+        row("Side energy",String(roundToInt(100*o->sideFraction))+"%");
+        row("Track confidence",String(roundToInt(100*o->confidence))+"%");
+    }
+    void updateTab() {
+        tab.setButtonText(settings?"Inspector":"Controls");
+        viewport.setVisible(settings); selector.setVisible(!settings);
+        for (auto* b : {&save,&recall,&reset}) b->setVisible(settings);
+    }
+    void timerCallback() override {
+        player.pollDevice(); stage.frame=player.scene();
+        if (!selected() && !stage.frame.objects.empty()) {
+            auto best=std::max_element(stage.frame.objects.begin(),stage.frame.objects.end(),
+                [](const auto& a,const auto& b){return a.relativeDb<b.relativeDb;});
+            currentId=best->id;
+        }
+        stage.selection=currentId;
+        if (!selector.isPopupActive()) {
+            std::vector<int> ids;
+            for (auto& o : stage.frame.objects) ids.push_back(o.id);
+            if (ids!=listed) {
+                listed=ids; selector.clear(dontSendNotification);
+                for (int id : ids) selector.addItem("Object "+String(id),id);
+            }
+            selector.setSelectedId(currentId,dontSendNotification);
+        }
+        play.setButtonText(player.playing()?"Pause":"Play");
+        play.setEnabled(player.duration()>0 && player.deviceError().isEmpty());
+        if (!dragging && player.duration()>0) timeline.setValue(player.position()/player.duration(),dontSendNotification);
+        lagMs=player.sampleRate()>0?roundToInt(1000*(player.audiblePosition()-stage.frame.sample/player.sampleRate())):0;
+        repaint();
+    }
+    void applyPreset(const var& value) {
+        loadingPreset=true; bool ok=controls.restore(value); loadingPreset=false;
+        if (ok) player.configure(config); else showError("The file contains no recognised settings.");
+    }
+    void showError(String message) {
+        AlertWindow::showMessageBoxAsync(MessageBoxIconType::WarningIcon,"Soundstage",message);
+    }
+    void loadAudio(const File& file) {
+        auto error=player.open(file);
+        if (error.isNotEmpty()) showError(error); else currentId=0;
+    }
+    void choose(bool preset,bool write) {
+        chooser=std::make_unique<FileChooser>(write?"Save experimental preset":preset?"Open experimental preset":"Open stereo audio",
+                    File{},preset?"*.json":"*.wav;*.wave;*.aif;*.aiff;*.aifc");
+        int mode=write ? FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting : FileBrowserComponent::openMode;
+        chooser->launchAsync(mode | FileBrowserComponent::canSelectFiles,[safe=Component::SafePointer<MainView>(this),preset,write](const FileChooser& fc) {
+            if (!safe) return;
+            auto f=fc.getResult(); if (f==File{}) return;
+            if (!preset) {safe->loadAudio(f); return;}
+            if (write) {
+                if (!f.withFileExtension("json").replaceWithText(JSON::toString(safe->controls.preset())))
+                    safe->showError("Could not write this preset.");
+            } else safe->applyPreset(JSON::parse(f));
+        });
+    }
+    Theme theme;
+    Playback player;
+    Stage stage;
+    stage::Config config;
+    Controls controls; Viewport viewport;
+    TextButton open{"Open file..."},play{"Play"},restart{"Restart"},tab{"Controls"},save{"Save..."},recall{"Load..."},reset{"Reset"},
+               reference{"Reference mix"};
+    Slider timeline; ComboBox selector;
+    Rectangle<int> sidebar,view,transport;
+    bool dragging{},settings{},loadingPreset{};
+    int currentId{},lagMs{};
+    std::vector<int> listed;
+    var defaults;
+    std::unique_ptr<FileChooser> chooser;
+};
+
+class Window final : public DocumentWindow {
+public:
+    explicit Window(const File& initial) : DocumentWindow("Soundstage",ink::background,allButtons) {
+        setUsingNativeTitleBar(true);
+        setContentOwned(new MainView(initial),true);
+        setResizable(true,false); setResizeLimits(820,580,2600,1700);
+        centreWithSize(getWidth(),getHeight()); setVisible(true);
+    }
+    void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
+};
+class App final : public JUCEApplication {
+public:
+    const String getApplicationName() override {return "Soundstage";}
+    const String getApplicationVersion() override {return "0.1.0";}
+    void initialise(const String&) override {
+        auto args=getCommandLineParameterArray();
+        window=std::make_unique<Window>(args.isEmpty()?File{}:File::getCurrentWorkingDirectory().getChildFile(args[0]));
+    }
+    void shutdown() override {window.reset();}
+private:
+    std::unique_ptr<Window> window;
+};
+}
+START_JUCE_APPLICATION(App)

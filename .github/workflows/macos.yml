@@ -1,0 +1,36 @@
+name: Apple Silicon standalone
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure arm64 Release
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+      - name: Build
+        run: cmake --build build --parallel 3
+      - name: Test the engine and analyse the bundled stereo fixture
+        run: |
+          ctest --test-dir build --output-on-failure
+          build/soundstage_analyse assets/reference.wav 200 > reference.csv
+          test "$(wc -l < reference.csv)" -gt 100
+      - name: Verify and package the application
+        run: |
+          app=build/Soundstage_artefacts/Release/Soundstage.app
+          lipo -verify_arch arm64 "$app/Contents/MacOS/Soundstage"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --strict --deep "$app"
+          ditto -c -k --keepParent "$app" Soundstage-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Soundstage-macOS-arm64
+          path: Soundstage-arm64.zip
+          if-no-files-found: error

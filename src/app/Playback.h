@@ -1,0 +1,81 @@
+#pragma once
+#include "../core/Analysis.h"
+#include <juce_audio_devices/juce_audio_devices.h>
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <atomic>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+class Playback final : private juce::AudioIODeviceCallback {
+public:
+    Playback();
+    ~Playback() override;
+    juce::String open(const juce::File&);
+    void reference();
+    void toggle();
+    void seek(double seconds);
+    void configure(stage::Config);
+    void pollDevice();
+    double position() const;
+    double audiblePosition() const;
+    bool playing() const { return running.load(); }
+    double duration() const { return fileRate ? fileLength / fileRate : 0; }
+    double sampleRate() const { return fileRate; }
+    const juce::String& title() const { return name; }
+    bool isReference() const { return demo; }
+    const juce::String& deviceError() const { return deviceMessage; }
+    stage::Frame scene();
+    double analysisMs() const { return costMs.load(); }
+    int underruns() const { return shortReads.load(); }
+    int outputLatencyMs() const;
+    int blockSize() const { return block.load(); }
+
+private:
+    using Reader = std::unique_ptr<juce::AudioFormatReader>;
+    using Factory = std::function<Reader()>;
+    juce::String load(Factory, juce::String, bool);
+    void startAudio(double seconds, bool resume);
+    void startAnalysis(double seconds);
+    void stopWorkers();
+    void audioDeviceIOCallbackWithContext(const float* const*, int, float* const*, int, int,
+                                          const juce::AudioIODeviceCallbackContext&) override;
+    void audioDeviceAboutToStart(juce::AudioIODevice*) override;
+    void audioDeviceStopped() override;
+
+    juce::AudioFormatManager formats;
+    juce::AudioDeviceManager devices;
+    Factory createReader;
+    juce::String name, deviceMessage;
+    bool demo{}, attached{};
+    double fileRate{}, streamRate{48000}, origin{};
+    juce::int64 fileLength{}, streamLength{};
+    stage::Config config;
+    static constexpr int capacity = 16385;
+    juce::AudioBuffer<float> ring{2, capacity};
+    juce::AbstractFifo fifo{capacity};
+    std::atomic<bool> running{}, primed{}, deviceChanged{}, outputAvailable{};
+    std::atomic<juce::int64> consumed{};
+    std::atomic<double> hardwareRate{}, costMs{};
+    std::atomic<int> latency{}, block{}, shortReads{};
+    std::mutex frameMutex;
+    std::deque<stage::Frame> frames;
+    stage::Frame displayed;
+    // The owner joins before rebasing the file clock or releasing the readers.
+    struct Worker {
+        template<class Task> void start(Task task) {
+            stop();
+            cancelled = false;
+            thread = std::thread([this, task=std::move(task)]() mutable { task(cancelled); });
+        }
+        void stop() {
+            cancelled = true;
+            if (thread.joinable()) thread.join();
+        }
+        ~Worker() { stop(); }
+        std::atomic<bool> cancelled{};
+        std::thread thread;
+    };
+    Worker audioWorker, analysisWorker;
+};
