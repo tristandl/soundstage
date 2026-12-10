@@ -25,6 +25,11 @@ Object smooth(const Object& old, const Object& measured, float a) {
     o.pan = std::lerp(old.pan,o.pan,a);
     o.centreHz = blendHz(old.centreHz,o.centreHz,a);
     o.peakHz = blendHz(old.peakHz,o.peakHz,a);
+    for (size_t i=0;i<o.spectrum.size();++i)
+        o.spectrum[i]=std::lerp(old.spectrum[i],o.spectrum[i],a);
+    for (size_t i=0;i<o.instrumentScores.size();++i)
+        o.instrumentScores[i]=std::lerp(old.instrumentScores[i],o.instrumentScores[i],a);
+    o.previousInstrument=suggestedInstrument(o.instrumentScores,allInstruments,old.previousInstrument);
     o.lowHz=blendHz(old.lowHz,o.lowHz,a);
     o.highHz=blendHz(old.highHz,o.highHz,a);
     // Smooth the proportion used by the depth mapping independently of level.
@@ -66,7 +71,9 @@ Frame DisplayScene::advance(const Frame& input, double rate) {
     // bass and lead. Bound the boost so a quiet noise floor stays quiet.
     auto prominence=[&](const Object& o) {
         float weight=std::min(1.f,settings.sensitivity*.014f);
-        float boost=std::clamp(o.registerDb-o.relativeDb,0.f,32.f)*weight;
+        const float lateralWeight=std::clamp((settings.sensitivity-40.f)/45.f,0.f,1.f);
+        const float sideLift=std::clamp(o.sideRegisterDb-o.registerDb,0.f,12.f)*lateralWeight;
+        float boost=std::clamp(o.registerDb+sideLift-o.relativeDb,0.f,32.f+6.f*lateralWeight)*weight;
         return std::min(0.f,o.relativeDb+boost);
     };
     auto observe = [&](Track& t, const Object& o) {

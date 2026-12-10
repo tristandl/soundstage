@@ -12,11 +12,15 @@
 
 namespace stage {
 namespace {
+// Invert a sine/cosine constant-power panner using only its channel gains.
+float stereoBalance(float left, float right) {
+    return (4 / juce::MathConstants<float>::pi) * std::atan2(right,left) - 1;
+}
 float unit(float x) { return std::clamp(x, 0.0f, 1.0f); }
 float db(float x) { return 10.0f * std::log10(std::max(x, 1.0e-12f)); }
 constexpr int bands=frequencyBands, pans=panColumns, maxTracks=24;
 int registerOf(float hz) { return hz<250 ? 0 : hz<1200 ? 1 : hz<3500 ? 2 : 3; }
-struct Bin { float hz, power, pan, width, coherence, side, pcmPower, sustainedPan; };
+struct Bin { float hz, power, pan, width, coherence, side, pcmPower, sustainedPan; int band; };
 struct Seed { int band, pan; float energy; };
 struct Weighted { float value, weight; };
 float percentile(std::vector<Weighted>& data, float q) {
@@ -28,11 +32,15 @@ float percentile(std::vector<Weighted>& data, float q) {
     return data.back().value;
 }
 struct Group {
+    float fundamentalHz{};
+    BandPowers spectrum{};
     std::vector<Weighted> freqs, left, right;
     float energy{}, pcmEnergy{}, logHz{}, pan{}, coherence{}, side{}, low{}, high{}, peak{}, peakHz{};
     void add(const Bin& b, float e) {
         energy += e;
-        pcmEnergy += b.pcmPower * (e/b.power);
+        const float pcm=b.pcmPower * (e/b.power);
+        pcmEnergy += pcm;
+        spectrum[b.band] += pcm;
         logHz += e * std::log2(b.hz);
         pan += e * b.pan;
         coherence += e * b.coherence;
@@ -45,11 +53,73 @@ struct Group {
         right.push_back({std::min(1.0f, b.pan + b.width), e});
     }
 };
+// Follow repeated rises in directional treble, independently of changing
+// object IDs. Corroborate a pulse at its first and second repetition.
+struct TrebleRhythm {
+    std::array<float,128> history{};
+    float previousDb=-100, strength{};
+    int write{}, count{};
+    void push(float power,float dt) {
+        const float level=std::max(-90.f,db(power));
+        history[write]=std::clamp((level-previousDb)/12.f,0.f,1.f);
+        previousDb=level;
+        write=(write+1)%int(history.size());
+        count=std::min(count+1,int(history.size()));
+        if (write%4) return;
+        const int samples=std::min(count,int(std::round(1.25f/dt)));
+        const int maxLag=std::min(samples/4,int(std::round(.24f/dt)));
+        const int length=samples-2*maxLag;
+        auto correlation=[&](int lag) {
+            float sx=0,sy=0,xx=0,yy=0,xy=0;
+            for (int i=0;i<length;++i) {
+                int end=write+2*int(history.size())-1-i;
+                const float x=history[size_t(end)%history.size()], y=history[size_t(end-lag)%history.size()];
+                sx+=x; sy+=y; xx+=x*x; yy+=y*y; xy+=x*y;
+            }
+            const float vx=xx-sx*sx/length, vy=yy-sy*sy/length;
+            if (std::min(vx,vy)<.0015f*length) return 0.f;
+            return (xy-sx*sy/length)/std::sqrt(vx*vy);
+        };
+        float best=0;
+        if (samples*dt>=.72f)
+            for (int lag=std::max(2,int(std::ceil(.075f/dt)));lag<=maxLag;++lag)
+                best=std::max(best,.58f*correlation(lag)+.42f*correlation(2*lag));
+        strength=std::lerp(strength,unit((best-.18f)/.43f),.30f);
+    }
+};
 struct Track {
     Object obj;
     float previousPower{}, peakPower{}, lowBase{}, highBase{};
+    float transient{}, sustain{}, previousPeakHz{};
     int age{}, missed{}, troughHops{};
 };
+
+InstrumentScores instrumentEvidence(Track& t,const Object& o,float dt,float rhythm) {
+    const float change=t.age ? std::abs(o.levelDb-db(t.previousPower)) : 0;
+    const float step=unit((change-1.4f)/8);
+    t.transient=std::max(step,t.transient*std::exp(-dt/.18f));
+    // missed is incremented at the start of a hop, so one is uninterrupted.
+    const float sustainTarget=(t.age && t.missed==1 && change<3) ? 1.f : 0.f;
+    t.sustain=std::lerp(t.sustain,sustainTarget,1-std::exp(-dt/.15f));
+    const float pitchFall=t.previousPeakHz>0 ? unit(std::log2(t.previousPeakHz/o.peakHz)*3) : 0;
+    t.previousPeakHz=o.peakHz;
+    const float percussive=std::max(t.transient,pitchFall);
+    const float pitch=o.fundamentalHz>0 ? o.fundamentalHz : o.peakHz;
+    const float low=unit(std::log2(230.f/pitch));
+    const float tonal=o.fundamentalHz>0 ? 1.f : unit((o.peakShare-.12f)/.43f);
+    const float noisy=unit((.32f-o.peakShare)/.26f);
+    const float treble=unit(std::log2(o.centreHz/2700.f));
+    const float mid=unit(std::log2(o.centreHz/120.f))*unit(std::log2(8000.f/o.centreHz));
+    const float drumBody=unit(std::log2(o.peakHz/100.f))*unit(std::log2(2200.f/o.peakHz));
+    return {low*o.lowFraction*(.20f+.80f*percussive),
+            mid*noisy*(.22f+.78f*percussive),
+            std::max(treble*noisy*(.35f+.45f*t.transient),
+                     (o.trebleSide ? 1.f : 0.f)*unit(std::log2(o.centreHz/2000.f))*
+                     unit(std::log2(o.highHz/o.lowHz)/.45f)*rhythm),
+            low*tonal*t.sustain*(1-.55f*percussive),
+            drumBody*tonal*(.12f+.88f*percussive),
+            (o.fundamentalHz>0 ? 1.f : 0.f)*unit(std::log2(pitch/85.f))*t.sustain*(1-.60f*percussive)};
+}
 }
 
 float depth(const Object& o, const DepthWeights& w) {
@@ -58,10 +128,13 @@ float depth(const Object& o, const DepthWeights& w) {
         + w.level * unit(-o.relativeDb / 36.0f) + w.lowLoss * o.lowLoss + w.highLoss * o.highLoss;
     return unit(distance);
 }
-float opacity(const Object& o, float floor, float rangeDb, float curve, std::optional<float> reference) {
+float levelFraction(const Object& o, float rangeDb, std::optional<float> reference) {
     const auto meter=o.displayMeter.value_or(MeterLevels{o.rmsDbfs,o.belowLoudestDb});
     const float level=reference ? meter.absoluteDb-*reference : meter.relativeDb;
-    float t = unit(1 + level / std::max(1.0f, rangeDb));
+    return unit(1 + level / std::max(1.0f, rangeDb));
+}
+float opacity(const Object& o, float floor, float rangeDb, float curve, std::optional<float> reference) {
+    const float t=levelFraction(o,rangeDb,reference);
     return o.presence * (floor + (1 - floor) * std::pow(t, curve));
 }
 
@@ -85,8 +158,10 @@ struct Analyser::Impl {
     std::deque<Frame> future;
     float referencePower{};
     std::array<float,4> registerPower{};
+    std::array<std::array<float,4>,2> sideRegisterPower{};
     StereoEnergy stereoEnergy{};
     std::array<std::array<float,bands>,2> trebleMemory{};
+    std::array<TrebleRhythm,2> trebleRhythm{};
     Impl(double r, Config c, std::int64_t start) :
         cfg(c), percussion(r), rate(r), n(c.fftSize), step(std::clamp(int(std::round(r * 0.015)), 1, n / 2)),
         time(start), fft(int(std::log2(n))), wl(n), wr(n), window(n), inputL(n), inputR(n),
@@ -132,12 +207,12 @@ struct Analyser::Impl {
             const float pcmPower=energy;
             energy *= 0.4f + 0.6f * std::min(1.0f, hz / 150.0f);
             if (energy < 1e-11f) continue;
-            float pan = (std::sqrt(b)-std::sqrt(a)) / (std::sqrt(b)+std::sqrt(a));
+            float pan = stereoBalance(std::sqrt(a),std::sqrt(b));
             float coh = unit(std::norm(cross[k]) / std::max(1e-20f, autoL[k]*autoR[k]));
             float side = unit(0.5f - ab.real() / (a + b));
             float extent = (1 - std::abs(pan)) * std::max(std::sqrt(1 - coh), std::max(0.0f, 2*side - 1));
             const float lMean=std::sqrt(autoL[k]),rMean=std::sqrt(autoR[k]);
-            bins.push_back({hz,energy,pan,extent,coh,side,pcmPower,(rMean-lMean)/(rMean+lMean)});
+            bins.push_back({hz,energy,pan,extent,coh,side,pcmPower,stereoBalance(lMean,rMean),int(std::round(bandFor(hz)))});
         }
         flux={};
         for (int i=0;i<int(treble.size());++i) {
@@ -175,6 +250,7 @@ struct Analyser::Impl {
         std::array<std::pair<int,int>,2> spans{};
         const float memory=std::exp(-step/float(rate*.16));
         for (int side=0;side<2;++side) {
+            trebleRhythm[side].push(std::accumulate(current[side].begin(),current[side].end(),0.f),float(step/rate));
             auto& envelope=trebleMemory[side];
             for (int b=0;b<bands;++b) envelope[b]=std::lerp(current[side][b],envelope[b],memory);
             const float threshold=std::max(1e-10f,.035f * *std::max_element(envelope.begin(),envelope.end()));
@@ -194,10 +270,69 @@ struct Analyser::Impl {
         return share;
     }
 
+    // Only combine resolved partials. A spectral valley can separate two
+    // harmonics of a voice just as easily as two independent instruments.
+    std::vector<Group> harmonicGroups(const std::vector<Bin>& bins, const std::vector<float>& treble,
+                                      std::vector<bool>& assigned) const {
+        struct Peak { size_t index; float hz; };
+        std::vector<Peak> peaks;
+        const float binHz=float(rate/n);
+        for (size_t i=0;i<bins.size();++i) {
+            const auto& b=bins[i];
+            if (b.hz>5000) break;
+            if ((b.coherence<.80f && std::abs(b.pan)<.95f) || treble[i]>.25f || b.power<1e-9f) continue;
+            const float left=i>0 && b.hz-bins[i-1].hz<1.5f*binHz ? bins[i-1].pcmPower : 0;
+            const float right=i+1<bins.size() && bins[i+1].hz-b.hz<1.5f*binHz ? bins[i+1].pcmPower : 0;
+            if (b.pcmPower<=std::max(left,right)) continue;
+            const float a=db(left), c=db(right), middle=db(b.pcmPower);
+            float offset=.5f*(a-c)/std::min(-1e-5f,a+c-2*middle);
+            peaks.push_back({i,b.hz+binHz*std::clamp(offset,-.5f,.5f)});
+        }
+        std::vector<Group> result;
+        for (const auto& root : peaks) {
+            if (root.hz>500 || result.size()>=6) break;
+            if (root.hz<std::max(80.f,3.5f*binHz) || assigned[root.index]) continue;
+            const auto& base=bins[root.index];
+            std::vector<size_t> partials{root.index};
+            int lowMatches=0;
+            for (int harmonic=2;harmonic<=24 && harmonic*root.hz<=5000;++harmonic) {
+                const float target=harmonic*root.hz;
+                const float tolerance=std::min(.18f*root.hz,.32f*binHz+.006f*target);
+                auto it=std::lower_bound(peaks.begin(),peaks.end(),target-tolerance,
+                                         [](const Peak& p,float hz){return p.hz<hz;});
+                for (;it!=peaks.end() && it->hz<=target+tolerance;++it) {
+                    const auto& b=bins[it->index];
+                    if (assigned[it->index] || std::abs(b.pan-base.pan)>.11f ||
+                        b.pcmPower<base.pcmPower*.0005f || b.pcmPower>base.pcmPower*16) continue;
+                    partials.push_back(it->index);
+                    if (harmonic<=4) ++lowMatches;
+                    break;
+                }
+            }
+            if (partials.size()<4 || lowMatches<2) continue;
+            auto& group=result.emplace_back();
+            group.fundamentalHz=root.hz;
+            for (auto index : partials) {
+                // Include the Hann main lobe, leaving bins with independent
+                // stereo placement and directional treble in their own masks.
+                for (size_t i=index>2 ? index-2 : 0;i<std::min(bins.size(),index+3);++i) {
+                    const auto& b=bins[i];
+                    if (assigned[i] || std::abs(b.hz-bins[index].hz)>2.1f*binHz ||
+                        std::abs(b.pan-base.pan)>.15f || treble[i]>=1) continue;
+                    group.add(b,b.power*(1-treble[i]));
+                    assigned[i]=true;
+                }
+            }
+        }
+        return result;
+    }
+
     std::vector<Object> group(const std::vector<Bin>& bins) {
         StereoEnergy grid{}, residual{};
         Group directional[2];
         auto treble=trebleWeights(bins);
+        std::vector<bool> assigned(bins.size());
+        auto tonal=harmonicGroups(bins,treble,assigned);
         for (size_t k=0;k<bins.size();++k) {
             const auto& b=bins[k];
             if (treble[k]>0) directional[b.pan>0].add(b,b.power*treble[k]);
@@ -207,7 +342,7 @@ struct Analyser::Impl {
                 for (int j=pi;j<=std::min(pi+1,pans-1);++j) {
                     float power=b.power*(1-std::abs(f-i))*(1-std::abs(p-j));
                     grid[i*pans+j]+=power;
-                    residual[i*pans+j]+=power*(1-treble[k]);
+                    if (!assigned[k]) residual[i*pans+j]+=power*(1-treble[k]);
                 }
         }
         const float memory=std::exp(-step/float(rate*.12));
@@ -270,7 +405,7 @@ struct Analyser::Impl {
         // Overlapping local masks. Normalisation preserves assigned TF power.
         for (size_t k=0;k<bins.size();++k) {
             const auto& b=bins[k];
-            if (treble[k]>=1) continue;
+            if (assigned[k] || treble[k]>=1) continue;
             std::array<float,maxTracks> weights{};
             float sum = 0, f = bandFor(b.hz), p = panFor(b.pan);
             for (size_t i = 0; i < seeds.size(); ++i) {
@@ -284,14 +419,18 @@ struct Analyser::Impl {
                 if (weights[i] > sum*0.001f) groups[groupOf[i]].add(b, b.power * (1-treble[k]) * weights[i]/sum);
         }
         std::vector<Object> objects;
+        for (auto& group : tonal) groups.push_back(std::move(group));
+        const auto directionalStart=groups.size();
         groups.push_back(std::move(directional[0]));
         groups.push_back(std::move(directional[1]));
         for (size_t index=0;index<groups.size();++index) {
             auto& g=groups[index];
             if (g.energy < std::max(1e-9f, peak * .00002f)) continue;
             Object o;
-            if (index>=seeds.size()) o.trebleSide=index==seeds.size() ? -1 : 1;
+            if (index>=directionalStart) o.trebleSide=index==directionalStart ? -1 : 1;
             float tail = (1 - cfg.coverage) / 2;
+            o.spectrum=g.spectrum;
+            o.fundamentalHz=g.fundamentalHz; o.peakShare=g.peak/g.energy;
             o.lowHz = percentile(g.freqs, tail); o.highHz = percentile(g.freqs, 1-tail);
             o.left = percentile(g.left, .05f); o.right = percentile(g.right, .95f);
             o.centreHz = std::exp2(g.logHz/g.energy); o.peakHz = g.peakHz;
@@ -309,13 +448,19 @@ struct Analyser::Impl {
         for (auto& o : objects) referencePower = std::max(referencePower, o.directPower);
         float loudest = -120;
         for (const auto& o : objects) loudest = std::max(loudest,o.rmsDbfs);
-        for (auto& p : registerPower) p*=std::exp(-dt/.45f);
+        const float registerRelease=std::exp(-dt/.45f);
+        for (auto& p : registerPower) p*=registerRelease;
+        for (auto& side : sideRegisterPower) for (auto& p : side) p*=registerRelease;
         for (const auto& o : objects) {
             auto& p=registerPower[registerOf(o.centreHz)];
             p=std::max(p,o.directPower);
+            if (std::abs(o.pan)>.18f) {
+                auto& side=sideRegisterPower[o.pan>0][registerOf(o.centreHz)];
+                side=std::max(side,o.directPower);
+            }
         }
         // Strongest groups have first choice of existing identities.
-        std::stable_sort(objects.begin(), objects.end(), [](auto a, auto b){return a.levelDb > b.levelDb;});
+        std::stable_sort(objects.begin(), objects.end(), [](const auto& a, const auto& b){return a.levelDb > b.levelDb;});
         for (auto o : objects) {
             Track* best = nullptr;
             float bestCost = 1;
@@ -341,6 +486,8 @@ struct Analyser::Impl {
             o.id = t.obj.id;
             o.belowLoudestDb = o.rmsDbfs-loudest;
             o.registerDb=std::min(0.f,o.levelDb-db(registerPower[registerOf(o.centreHz)]));
+            if (std::abs(o.pan)>.18f)
+                o.sideRegisterDb=std::min(0.f,o.levelDb-db(sideRegisterPower[o.pan>0][registerOf(o.centreHz)]));
             o.relativeDb = std::min(0.0f, db(power) - db(referencePower));
             const float precedingPeak = t.peakPower;
             t.peakPower = std::max(power, precedingPeak * std::exp(-dt/0.35f));
@@ -370,6 +517,12 @@ struct Analyser::Impl {
                 o.centreHz = std::exp2(std::lerp(std::log2(t.obj.centreHz),std::log2(o.centreHz),a));
                 float release = 1 - std::exp(-dt/.09f);
                 o.relativeDb = std::lerp(t.obj.relativeDb,o.relativeDb,o.relativeDb > t.obj.relativeDb ? a : release);
+            }
+            const auto evidence=instrumentEvidence(t,o,dt,o.trebleSide ? trebleRhythm[o.trebleSide>0].strength : 0.f);
+            for (size_t i=0;i<evidence.size();++i) {
+                const float previous=t.obj.instrumentScores[i];
+                const float tau=evidence[i]>previous ? .045f : .23f;
+                o.instrumentScores[i]=std::lerp(previous,evidence[i],1-std::exp(-dt/tau));
             }
             t.obj = o; t.previousPower = power; ++t.age; t.missed = 0;
         }

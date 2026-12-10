@@ -19,6 +19,55 @@ juce::Colour colour(int id) {
 }
 }
 namespace {
+using Point=juce::Point<float>;
+using Rect=juce::Rectangle<float>;
+
+juce::Colour frequencyColour(float hz) {
+    static const std::array<juce::Colour,4> colours{juce::Colour(0xfff6ac64),juce::Colour(0xffe4d879),
+                                                  juce::Colour(0xff57d6ce),juce::Colour(0xffbe9afa)};
+    const float decade=std::clamp(std::log10(hz/20.f),0.f,3.f);
+    const int index=std::min(2,int(decade));
+    return colours[index].interpolatedWith(colours[index+1],decade-index);
+}
+void frequencyStripe(juce::Graphics& g,Rect area,float low,float high,float alpha) {
+    // Insert decade stops inside the interval so a wide band's colour always
+    // agrees with the axis, even when custom height changes its pixel span.
+    auto colour=[&](float hz){return frequencyColour(hz).withAlpha(alpha);};
+    juce::ColourGradient gradient(colour(low),area.getBottomLeft(),colour(high),area.getTopLeft(),false);
+    for (float hz : {200.f,2000.f})
+        if (hz>low && hz<high) gradient.addColour(std::log(hz/low)/std::log(high/low),colour(hz));
+    g.setGradientFill(gradient); g.fillRect(area);
+}
+
+juce::Path quad(Point a, Point b, Point c, Point d) {
+    juce::Path path;
+    path.startNewSubPath(a); path.lineTo(b); path.lineTo(c); path.lineTo(d); path.closeSubPath();
+    return path;
+}
+void paintPrism(juce::Graphics& g, Rect front, Rect back, juce::Colour colour, float alpha,
+                float fog, juce::Path& hit) {
+    colour=colour.interpolatedWith(juce::Colour(0xff9eaebc),fog*.78f);
+    auto face=[&](Point a,Point b,Point c,Point d,juce::Colour tint) {
+        auto path=quad(a,b,c,d);
+        g.setColour(tint.withAlpha(alpha)); g.fillPath(path);
+        g.setColour(tint.brighter(.38f).withAlpha(alpha*(.85f-.45f*fog)));
+        g.strokePath(path,juce::PathStrokeType(1));
+        hit.addPath(path);
+    };
+    if (back.getX()<front.getX())
+        face(front.getTopLeft(),back.getTopLeft(),back.getBottomLeft(),front.getBottomLeft(),colour.darker(.55f));
+    if (back.getRight()>front.getRight())
+        face(front.getTopRight(),back.getTopRight(),back.getBottomRight(),front.getBottomRight(),colour.darker(.55f));
+    if (back.getY()<front.getY())
+        face(front.getTopLeft(),back.getTopLeft(),back.getTopRight(),front.getTopRight(),colour.brighter(.55f));
+    if (back.getBottom()>front.getBottom())
+        face(front.getBottomLeft(),back.getBottomLeft(),back.getBottomRight(),front.getBottomRight(),colour.darker(.35f));
+    g.setColour(colour.withAlpha(alpha));
+    g.fillRect(front);
+    g.setColour(colour.brighter(.48f).withAlpha(alpha));
+    g.drawRect(front,1);
+    hit.addRectangle(front.expanded(2));
+}
 void paintBar(juce::Graphics& g, juce::Rectangle<float> bar, juce::Colour colour,
               float alpha, float depth, float haze) {
     // Nested half-step contours straddle the measured boundary. Normalising
@@ -59,7 +108,11 @@ void Stage::paint(juce::Graphics& g) {
     g.setGradientFill(juce::ColourGradient(juce::Colour(0xff192733),area.getCentreX(),0,
                       juce::Colour(0xff0f171f),area.getCentreX(),area.getBottom(),false));
     g.fillRoundedRectangle(area,9);
+    const bool perspective=mapping.view==StageView::perspective;
+    const bool levelView=mapping.view==StageView::levelDepth;
+    const bool plane=mapping.view==StageView::frequency;
     const float x0=58, x1=area.getWidth()-31, y0=36, y1=area.getHeight()-59;
+    const stage::DepthAxis depthAxis{x0,x1};
     const float cx=(x0+x1)/2, h=y1-y0, w=x1-x0;
     // Fit both top edges when pitching the camera, including at the highest
     // elevation. The same projection puts each bar and its footprint on one vertical.
@@ -67,38 +120,47 @@ void Stage::paint(juce::Graphics& g) {
     const float wall=std::cos(pitch), deck=.85f*std::sin(pitch);
     const float fit=h/std::max(wall,deck+wall*(1-mapping.perspective));
     auto project = [&](float pan,float freq,float z) {
-        float scale=mapping.perspectiveView ? 1-z*mapping.perspective : 1;
+        float scale=perspective ? 1-z*mapping.perspective : 1;
         float yn=std::clamp(std::log2(freq/20.0f)/std::log2(1000.0f),0.0f,1.0f);
-        return juce::Point<float>{cx+.5f*w*pan*scale, mapping.perspectiveView ? y1-fit*(deck*z+wall*scale*yn) : y1-h*yn};
+        return juce::Point<float>{levelView ? depthAxis.x(z) : cx+.5f*w*pan*scale, perspective ? y1-fit*(deck*z+wall*scale*yn) : y1-h*yn};
+    };
+    auto partPoint=[&](float pan,float freq,float z) {
+        return project(stage::displayPan(pan,mapping.panSpread),freq,z);
     };
     auto line = [&](juce::Point<float> a,juce::Point<float> b,juce::Colour c,float weight=1.f) {
         g.setColour(c); g.drawLine({a,b},weight);
     };
-    if (!mapping.perspectiveView && mapping.energyLayer>0) {
+    if (plane && mapping.energyLayer>0) {
         // Each pixel holds measured energy before any source masks or display
         // gates. Limit local normalisation so quieter registers keep their detail.
         constexpr int cols=stage::panColumns, rows=stage::frequencyBands;
-        juce::Image field(juce::Image::ARGB,cols,rows,true);
+        // Resample the ungrouped field on the same pan scale as the object marks.
+        constexpr int pixels=101;
+        juce::Image field(juce::Image::ARGB,pixels,rows,true);
         const float peak=*std::max_element(frame.energy.begin(),frame.energy.end());
         const float range=28.f+.38f*sensitivity;
         for (int band=0;band<rows;++band) {
             auto row=frame.energy.begin()+band*cols;
             const float ref=std::max({1e-8f,peak*.04f,*std::max_element(row,row+cols)});
-            for (int col=0;col<cols;++col) {
-                const float db=10*std::log10(std::max(1e-12f,row[col])/ref);
+            for (int x=0;x<pixels;++x) {
+                const float rawPan=stage::displayPan(2.f*x/(pixels-1)-1,1.f/mapping.panSpread);
+                const float col=std::clamp((rawPan+1)*.5f*(cols-1),0.f,float(cols-1));
+                const int i=int(col);
+                const float power=std::lerp(row[i],row[std::min(i+1,cols-1)],col-i);
+                const float db=10*std::log10(std::max(1e-12f,power)/ref);
                 const float strength=std::clamp(1+db/range,0.f,1.f);
-                field.setPixelAt(col,rows-1-band,juce::Colour(0xff5698c9).withAlpha(.45f*strength*strength));
+                field.setPixelAt(x,rows-1-band,juce::Colour(0xff5698c9).withAlpha(.45f*strength*strength));
             }
         }
         juce::Graphics::ScopedSaveState save(g);
         g.reduceClipRegion(juce::Rectangle<float>(x0,y0,w,h).toNearestInt());
-        const float dx=w/(cols-1),dy=h/(4*std::log2(1000.f));
+        const float dx=w/(pixels-1),dy=h/(4*std::log2(1000.f));
         g.setImageResamplingQuality(juce::Graphics::mediumResamplingQuality);
         g.setOpacity(1);
-        g.drawImage(field,{x0-dx/2,y1-(rows-.5f)*dy,cols*dx,rows*dy});
+        g.drawImage(field,{x0-dx/2,y1-(rows-.5f)*dy,pixels*dx,rows*dy});
     }
     juce::Path floor;
-    if (mapping.perspectiveView) {
+    if (perspective) {
         floor.startNewSubPath(project(-1,20,0)); floor.lineTo(project(1,20,0));
         floor.lineTo(project(1,20,1)); floor.lineTo(project(-1,20,1)); floor.closeSubPath();
         g.setColour(juce::Colour(0xff293d47)); g.fillPath(floor);
@@ -107,32 +169,52 @@ void Stage::paint(juce::Graphics& g) {
             line(project(pan,20,0),project(pan,20,1),floorGrid);
         for (float z : {0.f,.25f,.5f,.75f,1.f}) line(project(-1,20,z),project(1,20,z),floorGrid);
     }
-    for (float pan : {-1.f,-.75f,-.5f,-.25f,0.f,.25f,.5f,.75f,1.f})
-        line(project(pan,20,1),project(pan,20000,1),ink::line.withAlpha(.6f));
+    for (float p : {-1.f,-.75f,-.5f,-.25f,0.f,.25f,.5f,.75f,1.f}) {
+        const float z=(p+1)*.5f;
+        line(project(p,20,levelView?z:1),project(p,20000,levelView?z:1),ink::line.withAlpha(.6f));
+    }
+    if (mapping.frequencyStripe) {
+        const float top=project(-1,20000,0).y;
+        frequencyStripe(g,{x0-6,top,3,y1-top},20,20000,1);
+    }
     for (float hz : {20.f,100.f,500.f,2000.f,10000.f,20000.f}) {
         auto front=project(-1,hz,0), back=project(-1,hz,1);
-        line(back,project(1,hz,1),ink::line.withAlpha(.65f));
-        if (mapping.perspectiveView) {
+        line(levelView?front.withX(x0):back,levelView?back.withX(x1):project(1,hz,1),ink::line.withAlpha(.65f));
+        if (perspective) {
             line(front,back,ink::line.withAlpha(.7f));
             line(project(1,hz,1),project(1,hz,0),ink::line.withAlpha(.55f));
         }
         ink::text(g, hz>=1000 ? juce::String(int(hz/1000))+"k" : juce::String(int(hz)),
-                  {2,front.y-8,x0-12,16},12,ink::muted,juce::Justification::centredRight);
+                  {2,front.y-8,x0-12,16},12,mapping.frequencyStripe ? frequencyColour(hz) : ink::muted,juce::Justification::centredRight);
     }
-    for (float pan : {-1.f,1.f}) line(project(pan,20,0),project(pan,20000,0),ink::line);
+    if (!levelView)
+        for (float pan : {-1.f,1.f}) line(project(pan,20,0),project(pan,20000,0),ink::line);
     ink::text(g,"Hz",{10,5,40,20},11,ink::muted,juce::Justification::centredRight);
     for (int p : {-1,0,1}) {
-        auto pt=project(float(p),20,0);
-        ink::text(g,p<0 ? "LEFT" : (p==0 ? "CENTRE" : "RIGHT"),{pt.x-28,pt.y+8,56,18},11,
-                  ink::muted,juce::Justification::centred);
+        auto pt=project(float(p),20,levelView ? (p+1)*.5f : 0);
+        auto label=levelView ? (p<0 ? "NEAR" : p>0 ? "FAR" : "DEPTH") : (p<0 ? "LEFT" : p>0 ? "RIGHT" : "CENTRE");
+        ink::text(g,label,{pt.x-28,pt.y+8,56,18},11,ink::muted,juce::Justification::centred);
     }
-    if (mapping.perspectiveView) {
+    const float legendY=area.getBottom()-12;
+    const juce::Colour shared{0xffe9b778};
+    if (levelView) {
+        const float exampleX=x0;
+        const float exampleWidth=depthAxis.width(.5f);
+        g.setColour(ink::mint); g.fillRect(Rect(exampleX,legendY-2,exampleWidth,4));
+        auto reference=mapping.fixedReference ? juce::String(mapping.referenceDbfs,0)+" dBFS" : juce::String("loudest");
+        auto caption=juce::String("Width   ")+juce::String(-mapping.dynamicRange/2,0)+" dB vs "+reference;
+        ink::text(g,caption,{exampleX+exampleWidth+8,legendY-8,w-exampleWidth-94,16},11,ink::muted);
+        g.setColour(shared); g.fillRect(Rect(x1-79,legendY-4,6,8));
+        ink::text(g,"2+ parts",{x1-68,legendY-8,70,16},11,ink::muted);
+        ink::text(g,"2+",{x1+2,y0-22,24,18},11,shared,juce::Justification::centred);
+        g.setColour(ink::line.withAlpha(.55f)); g.fillRect(Rect(x1+10,y0,7,h));
+    }
+    if (perspective) {
         auto far=project(1,20,1);
         line(far,{x1+2,far.y},ink::line.withAlpha(.60f));
         ink::text(g,"FAR",{x1+4,far.y-8,25,16},10,ink::muted);
         ink::text(g,"NEAR",{x1+4,y1-8,26,16},10,ink::muted);
-    } else {
-        float legendY=area.getBottom()-12;
+    } else if (plane) {
         ink::text(g,"DEPTH",{x0,legendY-8,45,16},10,ink::muted);
         ink::text(g,"Near",{x0+46,legendY-8,29,16},11,ink::paper);
         for (int i=0;i<4;++i)
@@ -144,33 +226,51 @@ void Stage::paint(juce::Graphics& g) {
         }
     }
     std::vector<const stage::Object*> order;
-    if (mapping.perspectiveView || mapping.energyLayer!=2)
+    if (!plane || mapping.energyLayer!=2)
         for (auto& o : frame.objects) order.push_back(&o);
     std::stable_sort(order.begin(),order.end(),[this](auto* a,auto* b){return mappedDepth(*a)>mappedDepth(*b);});
+    // A prism's front and back use the same camera transform as the floor.
+    auto atDepth=[&](Point p,float from,float to) {
+        const float scale=(1-mapping.perspective*to)/(1-mapping.perspective*from);
+        return Point(cx+(p.x-cx)*scale, y1-fit*deck*to+(p.y-y1+fit*deck*from)*scale);
+    };
     struct Glyph {
         const stage::Object* object;
         juce::Rectangle<float> bar;
         juce::Point<float> floorPoint;
-        float depth, alpha;
+        float depth, frontDepth, alpha;
         juce::Point<float> balance;
+        float extentLeft,extentRight;
     };
     std::vector<Glyph> glyphs;
+    std::array<int,stage::frequencyBands> overlap{};
     for (auto* obj : order) {
         auto& o=*obj;
-        float z=mappedDepth(o), scale=mapping.perspectiveView ? 1-z*mapping.perspective : 1;
+        const float depth=mappedDepth(o);
+        const float z=perspective ? std::clamp(depth-.055f,0.f,.89f) : depth;
+        const float scale=perspective ? 1-z*mapping.perspective : 1;
         float centre=mapping.peakCentre ? o.peakHz : o.centreHz;
-        auto pt=project(o.pan,centre,z);
-        auto left=project(std::clamp(o.pan+(o.left-o.pan)*mapping.width,-1.f,1.f),centre,z);
-        auto right=project(std::clamp(o.pan+(o.right-o.pan)*mapping.width,-1.f,1.f),centre,z);
-        float bw=std::max(right.x-left.x,10.f*scale);
-        auto bounds=stage::spectralBounds(project(o.pan,o.highHz,z).y,project(o.pan,o.lowHz,z).y,
+        auto pt=partPoint(o.pan,centre,z);
+        auto left=partPoint(std::clamp(o.pan+(o.left-o.pan)*mapping.width,-1.f,1.f),centre,z);
+        auto right=partPoint(std::clamp(o.pan+(o.right-o.pan)*mapping.width,-1.f,1.f),centre,z);
+        const auto reference=mapping.fixedReference ? std::optional<float>(mapping.referenceDbfs) : std::nullopt;
+        // The block sits on the balance point. Stereo spread has a separate
+        // whisker so a diffuse, left-leaning source cannot look centred.
+        const float extent=std::max(0.f,right.x-left.x);
+        const float bw=levelView ? depthAxis.width(stage::levelFraction(o,mapping.dynamicRange,reference))
+                                 : std::clamp(extent*.32f,10.f*scale,72.f*scale);
+        auto bounds=stage::spectralBounds(partPoint(o.pan,o.highHz,z).y,partPoint(o.pan,o.lowHz,z).y,
             pt.y,mapping.customHeight,mapping.height,mapping.minHeight*scale,mapping.maxHeight*scale);
-        juce::Rectangle<float> bar((left.x+right.x-bw)*.5f,bounds.top,bw,bounds.bottom-bounds.top);
-        auto reference=mapping.fixedReference ? std::optional<float>(mapping.referenceDbfs) : std::nullopt;
-        glyphs.push_back({obj,bar,project(o.pan,20,z).withX(bar.getCentreX()),z,
-                          stage::opacity(o,mapping.opacityFloor,mapping.dynamicRange,mapping.opacityCurve,reference),pt});
+        juce::Rectangle<float> bar(pt.x-bw*.5f,bounds.top,bw,bounds.bottom-bounds.top);
+        if (levelView && !o.releasing) {
+            const float peak=*std::max_element(o.spectrum.begin(),o.spectrum.end());
+            for (size_t i=0;i<overlap.size();++i)
+                if (stage::bandVisible(o.spectrum[i],peak)) ++overlap[i];
+        }
+        glyphs.push_back({obj,bar,project(0,20,depth).withX(atDepth(bar.getCentre(),z,depth).x),depth,z,
+                          stage::opacity(o,mapping.opacityFloor,mapping.dynamicRange,mapping.opacityCurve,reference),pt,left.x,right.x});
     }
-    if (mapping.perspectiveView && mapping.shadowStrength>0) {
+    if (perspective && mapping.shadowStrength>0) {
         juce::Graphics::ScopedSaveState save(g);
         g.reduceClipRegion(floor);
         for (const auto& glyph : glyphs) {
@@ -190,13 +290,26 @@ void Stage::paint(juce::Graphics& g) {
             }
         }
     }
+    if (levelView) {
+        for (int i=0;i<stage::frequencyBands;++i) if (overlap[i]>=2) {
+            const float top=project(0,stage::bandEdgeHz(i+1),0).y;
+            g.setColour(shared.withAlpha(overlap[i]==2 ? .76f : 1.f));
+            g.fillRect(Rect(x1+10,top,7,project(0,stage::bandEdgeHz(i),0).y-top));
+        }
+    }
+    if (!order.empty()) {
+        const auto core=mapping.customHeight ? juce::String("Solid  custom height")
+            : "Solid  "+juce::String(juce::roundToInt(coverage*100))+"% energy";
+        const auto key=core+"     Bands  quieter energy"+(levelView ? "" : "     Whiskers  stereo extent");
+        ink::text(g,key,{x0,4,w,19},11,ink::muted);
+    }
     hits.clear();
     for (const auto& glyph : glyphs) {
         const auto& o=*glyph.object;
         const auto& bar=glyph.bar;
         auto c=ink::colour(o.id);
         if (selection==o.id) {
-            if (mapping.perspectiveView && mapping.shadowStrength>0) {
+            if (perspective && mapping.shadowStrength>0) {
                 const float dashes[]{3.f,4.f};
                 g.setColour(c.withAlpha(.55f*o.presence*mapping.shadowStrength));
                 g.drawDashedLine({{glyph.floorPoint.x,bar.getBottom()},glyph.floorPoint},dashes,2,1);
@@ -206,21 +319,93 @@ void Stage::paint(juce::Graphics& g) {
             for (const auto x : {bracket.getX(),bracket.getRight()})
                 line({x,bracket.getCentreY()-3},{x,bracket.getCentreY()+3},edge);
         }
-        paintBar(g,bar,c,glyph.alpha,glyph.depth,mapping.haze);
-        // Stereo extent can span both sides even with an off-centre balance.
-        // The narrow mark locates the part inside its extent.
-        float markingY=std::clamp(glyph.balance.y,bar.getY(),bar.getBottom());
-        g.setColour(c.brighter(.55f).withAlpha(glyph.alpha));
-        g.fillRoundedRectangle(glyph.balance.x-1.5f,markingY-3,3,6,1.5f);
-        hits.emplace_back(o.id,bar.expanded(4));
+        if (!levelView && glyph.extentRight-glyph.extentLeft>bar.getWidth()+2) {
+            const float y=std::clamp(glyph.balance.y,bar.getY(),bar.getBottom());
+            const auto tint=c.withAlpha(.60f*glyph.alpha);
+            line({glyph.extentLeft,y},{glyph.extentRight,y},tint);
+            for (float x : {glyph.extentLeft,glyph.extentRight}) line({x,y-3},{x,y+3},tint);
+        }
+        juce::Path hit;
+        // Show each supported band in its own position. Leave spectral gaps
+        // empty outside the percentile core, even when its harmonics are far apart.
+        const float peak=*std::max_element(o.spectrum.begin(),o.spectrum.end());
+        const float fog=mapping.haze*std::sqrt(glyph.depth);
+        for (int i=0;i<stage::frequencyBands;++i) {
+            const float power=o.spectrum[i];
+            if (!stage::bandVisible(power,peak)) continue;
+            const float top=partPoint(o.pan,stage::bandEdgeHz(i+1),glyph.frontDepth).y;
+            const float bottom=partPoint(o.pan,stage::bandEdgeHz(i),glyph.frontDepth).y;
+            const float strength=std::clamp(1+std::log10(power/peak)/3,0.f,1.f);
+            const float stripeWidth=std::max(5.f,bar.getWidth()*.80f);
+            Rect stripe(bar.getCentreX()-stripeWidth/2,top+.5f,stripeWidth,std::max(1.f,bottom-top-1));
+            g.setColour(c.interpolatedWith(ink::muted,.45f*fog).withAlpha(glyph.alpha*(.34f+.34f*strength)));
+            g.fillRect(stripe);
+            if (mapping.frequencyStripe) {
+                g.setColour(frequencyColour(20.f*std::exp2(i/4.f)).withAlpha(glyph.alpha*.73f));
+                g.fillRect(stripe.withWidth(2.f));
+            }
+            hit.addRectangle(stripe);
+        }
+        if (perspective) {
+            const float z=glyph.frontDepth;
+            const Rect back(atDepth(bar.getTopLeft(),z,z+.11f),atDepth(bar.getBottomRight(),z,z+.11f));
+            paintPrism(g,bar,back,c,glyph.alpha,fog,hit);
+        } else {
+            paintBar(g,bar,c,glyph.alpha,glyph.depth,mapping.haze);
+            hit.addRectangle(bar.expanded(3));
+        }
+        if (mapping.frequencyStripe)
+            frequencyStripe(g,bar.withWidth(std::min(4.f,bar.getWidth()*.35f)),o.lowHz,o.highHz,
+                            glyph.alpha);
+        // A bright spine marks balance (or the depth coordinate) inside the span.
+        const float x=glyph.balance.x;
+        const float y=std::clamp(glyph.balance.y,bar.getY(),bar.getBottom());
+        line({x,bar.getY()},{x,bar.getBottom()},ink::paper.withAlpha(.70f*glyph.alpha),1.3f);
+        g.setColour(ink::paper.withAlpha(glyph.alpha));
+        g.fillEllipse(x-2,y-2,4,4);
+        hits.emplace_back(o.id,std::move(hit));
     }
-    if (pinned && (mapping.perspectiveView || mapping.energyLayer!=2)) {
-        auto anchor=project(pinned->pan,mapping.peakCentre?pinned->peakHz:pinned->centreHz,mappedDepth(*pinned));
+    // Lay out short callouts after painting the bars so a nearer face cannot
+    // cover their text. Prioritise the selected part, then the near ones.
+    std::vector<Rect> tags;
+    auto paintLabel=[&](const Glyph& glyph) {
+        const auto& o=*glyph.object;
+        if (mapping.labelMode==3 || (pinned && pinned->id==o.id)) return;
+        const int match=stage::suggestedInstrument(o.instrumentScores,mapping.candidates,o.previousInstrument);
+        juce::String name;
+        if (mapping.labelMode==2) name="Part "+juce::String(o.id);
+        else if (match>=0) name=juce::String(stage::instrumentNames[size_t(match)])+"?";
+        else if (o.trebleSide) name=o.trebleSide<0 ? "L treble" : "R treble";
+        else name="#"+juce::String(o.id);
+        const float tw=12.f+7.f*name.length();
+        const float x=std::clamp(glyph.balance.x+9,x0,x1-tw);
+        for (float shift : {0.f,-21.f,21.f,-42.f,42.f,-63.f,63.f}) {
+            Rect box(x,std::clamp(glyph.bar.getY()-16+shift,y0,y1-17),tw,17);
+            if (std::any_of(tags.begin(),tags.end(),[&](Rect r){return r.expanded(2).intersects(box);})) continue;
+            const auto tint=ink::colour(o.id);
+            const float alpha=.85f*o.presence;
+            const auto anchor=Point(glyph.balance.x,std::clamp(glyph.balance.y,glyph.bar.getY(),glyph.bar.getBottom()));
+            line(anchor,box.getConstrainedPoint(anchor),tint.withAlpha(.55f*alpha));
+            g.setColour(ink::background.withAlpha(alpha)); g.fillRoundedRectangle(box,3);
+            ink::text(g,name,box.reduced(4,0),12,tint.withAlpha(alpha),juce::Justification::centred,true);
+            tags.push_back(box);
+            juce::Path hit; hit.addRectangle(box); hits.emplace_back(o.id,std::move(hit));
+            break;
+        }
+    };
+    for (auto it=glyphs.rbegin();it!=glyphs.rend();++it) if (it->object->id==selection) paintLabel(*it);
+    for (auto it=glyphs.rbegin();it!=glyphs.rend();++it) if (it->object->id!=selection) paintLabel(*it);
+    if (pinned && (!plane || mapping.energyLayer!=2)) {
+        const float depth=mappedDepth(*pinned);
+        const float z=perspective ? std::clamp(depth-.055f,0.f,.89f) : depth;
+        auto anchor=partPoint(pinned->pan,mapping.peakCentre?pinned->peakHz:pinned->centreHz,z);
         const bool missing=std::none_of(order.begin(),order.end(),[&](auto* o){return o->id==pinned->id;});
         const bool held=missing || pinned->releasing;
         juce::String label="Part "+juce::String(pinned->id);
+        const int match=stage::suggestedInstrument(pinned->instrumentScores,mapping.candidates,pinned->previousInstrument);
+        if (mapping.labelMode==1 && match>=0) label=juce::String(stage::instrumentNames[size_t(match)])+"?  "+label;
         if (held) label+=missing ? "  last seen" : "  held";
-        const float tagWidth=held?116.f:70.f;
+        const float tagWidth=16+label.length()*7.f;
         auto tag=juce::Rectangle<float>(std::clamp(anchor.x+12,x0,x1-tagWidth),
                                        std::clamp(anchor.y-27,y0,y1-21),tagWidth,20);
         auto colour=held ? ink::muted : ink::colour(pinned->id);

@@ -1,5 +1,6 @@
 #pragma once
 #include "Percussion.h"
+#include "Instruments.h"
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -17,6 +18,9 @@ struct Config {
 
 struct MeterLevels { float absoluteDb, relativeDb; };
 
+inline constexpr int frequencyBands=41, panColumns=21;
+using BandPowers = std::array<float,frequencyBands>;
+
 struct Object {
     int id{};
     int trebleSide{}; // -1/+1 for a connected directional treble region
@@ -28,11 +32,15 @@ struct Object {
     bool releasing{};
     float rmsDbfs{-120}, belowLoudestDb{-120};
     std::optional<MeterLevels> displayMeter; // ballistics for the bar, separate from the inspector reading
+    float fundamentalHz{}, peakShare{};
+    int previousInstrument=-1; // display hysteresis for a confirmed match
+    InstrumentScores instrumentScores{};
+    BandPowers spectrum{}; // assigned PCM power per quarter octave, centred on 20 * 2^(band/4) Hz
+    float sideRegisterDb{-120}; // recent same-side register reference for directional energy
     float registerDb{-120}; // level relative to the strongest recent group in the same register
     float confirmedDb{-120}; // minimum sustained relative level within the lookahead window
 };
 
-inline constexpr int frequencyBands=41, panColumns=21;
 using StereoEnergy = std::array<float, frequencyBands*panColumns>;
 struct Frame {
     std::int64_t sample{};
@@ -49,6 +57,7 @@ struct DepthWeights {
 };
 
 float depth(const Object&, const DepthWeights&);
+float levelFraction(const Object&, float rangeDb, std::optional<float> fixedReferenceDbfs = {});
 float opacity(const Object&, float floor, float rangeDb, float curve,
               std::optional<float> fixedReferenceDbfs = {});
 

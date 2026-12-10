@@ -12,6 +12,9 @@ juce::String frequency(float);
 juce::Colour colour(int id);
 }
 
+enum class StageView { frequency=1, perspective, levelDepth };
+inline const juce::StringArray stageViews{"Frequency plane","Perspective stage","Level & depth"};
+
 struct Mapping {
     stage::DepthWeights weights;
     float depthRange = 1.3f, depthCurve = 0.85f, width = 1.0f, height = 1.0f;
@@ -19,15 +22,18 @@ struct Mapping {
     float elevation = 35.0f, shadowStrength = .80f;
     float opacityFloor = .16f, dynamicRange = 42, opacityCurve = 1.0f;
     float haze=.85f, referenceDbfs=-10;
-    int energyLayer=1;
-    bool peakCentre{}, perspectiveView{}, customHeight{}, fixedReference{};
+    float panSpread=2.f;
+    int energyLayer=1, labelMode=1, candidates=stage::allInstruments;
+    StageView view = StageView::frequency;
+    bool frequencyStripe=true;
+    bool peakCentre{}, customHeight{}, fixedReference{};
     bool operator==(const Mapping&) const = default;
 };
 class Stage final : public juce::Component {
 public:
     Mapping mapping;
     stage::Frame frame;
-    float sensitivity=50;
+    float coverage=.80f, sensitivity=50;
     int selection = 0;
     std::optional<stage::Object> pinned;
     std::function<void(int)> onSelect;
@@ -35,5 +41,5 @@ public:
     void mouseDown(const juce::MouseEvent&) override;
     float mappedDepth(const stage::Object&) const;
 private:
-    std::vector<std::pair<int,juce::Rectangle<float>>> hits;
+    std::vector<std::pair<int,juce::Path>> hits;
 };

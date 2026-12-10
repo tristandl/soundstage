@@ -37,7 +37,7 @@ void spatial() {
     stage::Config c; c.lookaheadMs=0;
     for (auto gains : {std::pair{1.f,1.f},{1.f,0.f},{0.f,1.f},{1.f,.5f}}) {
         auto frames=run(60,c,[&](int n){float s=.5f*tone(n,750);return std::pair{s*gains.first,s*gains.second};});
-        float target=(gains.second-gains.first)/(gains.first+gains.second);
+        float target=4.f/std::numbers::pi_v<float>*std::atan2(gains.second,gains.first)-1;
         const float expectedRms=10*std::log10(.0625f*(gains.first*gains.first+gains.second*gains.second));
         check(std::abs(strongest(frames[10]).rmsDbfs-expectedRms)<.05f,"Incorrect stereo mean-square calibration");
         int id=strongest(frames[10]).id;
@@ -128,6 +128,85 @@ void spectralInterval() {
     check(bounds.bottom-bounds.top==1,"Single-bin tones need a visible stroke");
     bounds=stage::spectralBounds(15,157,94,true,1,5,58);
     check(std::abs(bounds.bottom-bounds.top-58)<.001f,"Custom height limits");
+}
+void harmonicsAndOverlap() {
+    // A voiced series and an independent right-hand tone occupy the same
+    // quarter octave. The quiet tenth harmonic lies above the 80% interval.
+    constexpr float base=187.5f;
+    auto frames=run(90,{},[](int n) {
+        float voice=0;
+        constexpr std::array harmonics{.18f,.12f,.085f,.07f,.045f,0.f,0.f,0.f,0.f,.014f};
+        for (size_t i=0;i<harmonics.size();++i) voice+=harmonics[i]*tone(n,(i+1)*base);
+        float other=.085f*tone(n,1968.75f);
+        return std::pair{.924f*voice+.383f*other,.383f*voice+.924f*other};
+    });
+    auto& frame=frames.back();
+    auto voice=strongest(frame);
+    check(std::abs(voice.fundamentalHz-base)<3 && std::abs(voice.pan+.5f)<.03f,
+          "Same-pan harmonics did not follow their fundamental");
+    check(voice.highHz>2.8f*base && voice.highHz<9*base,"Incorrect core interval for a voiced series");
+    const int shared=int(std::round(4*std::log2(1875.f/20)));
+    const float peak=*std::max_element(voice.spectrum.begin(),voice.spectrum.end());
+    check(stage::bandVisible(voice.spectrum[shared],peak),"Missing quiet harmonic outside the 80% core");
+    check(!stage::bandVisible(voice.spectrum[shared-2],peak),"Empty space between harmonics was filled");
+    float total=0; int contributors=0;
+    for (const auto& o : frame.objects) if (!o.releasing) {
+        float sum=0; for (float power:o.spectrum) sum+=power;
+        check(std::abs(10*std::log10(sum)-o.rmsDbfs)<.02f,"Per-part spectrum lost assigned energy");
+        total+=sum;
+        if (stage::bandVisible(o.spectrum[shared],*std::max_element(o.spectrum.begin(),o.spectrum.end())))
+            ++contributors;
+    }
+    check(contributors==2,"An overlapping part was lost or counted twice");
+    check(total>.015f && total<.022f,"Harmonic grouping lost or duplicated mix power");
+    const int organ=int(stage::Instrument::organ);
+    check(stage::suggestedInstrument(voice.instrumentScores,stage::allInstruments)==organ,
+          "Sustained harmonic keys fixture should be a candidate for organ");
+    check(stage::suggestedInstrument(voice.instrumentScores,stage::allInstruments ^ (1<<organ))!=organ,
+          "Excluded instrument was still suggested");
+    stage::InstrumentScores ambiguous{.8f,.79f};
+    check(stage::suggestedInstrument(ambiguous,stage::allInstruments)==-1,"Ambiguous evidence must stay unlabelled");
+}
+void directionalShakerCue() {
+    // A quiet, rapidly repeating noise-like treble texture in one ear, with
+    // a stronger sustained bass in both. Swapping channels must swap the cue.
+    stage::Config c; c.lookaheadMs=0;
+    for (bool swap : {false,true}) {
+        auto frames=run(150,c,[&](int n) {
+            float texture=0;
+            for (int k=0;k<24;++k)
+                texture+=.001f*std::sin(2*std::numbers::pi*(5200+153*k)*n/rate+.53*k*k);
+            texture*=.12f+.88f*std::exp(-float(n%(rate/8))/(rate*.029f));
+            const float bass=.20f*tone(n,93.75f);
+            return std::pair{bass+(swap?.22f:1.f)*texture,bass+(swap?1.f:.22f)*texture};
+        });
+        int matches=0,bassMatches=0;
+        for (const auto& frame:frames) if (frame.sample>rate)
+            for (const auto& o:frame.objects) {
+                if (o.releasing) continue;
+                const int guess=stage::suggestedInstrument(o.instrumentScores,stage::allInstruments);
+                if (guess==int(stage::Instrument::shaker) && o.trebleSide==(swap?1:-1)) ++matches;
+                if (guess==int(stage::Instrument::bass) && std::abs(o.pan)<.05f) ++bassMatches;
+            }
+        check(matches>30 && bassMatches>30,"Shaker cue or steady bass lost in mirrored fixture");
+    }
+}
+void panAndLevelGeometry() {
+    for (float pan : {-1.f,-.5f,0.f,.5f,1.f}) {
+        check(stage::displayPan(pan,1)==pan,"Neutral spread changed balance");
+        float wide=stage::displayPan(pan,2);
+        check(std::abs(stage::displayPan(wide,.5f)-pan)<1e-5f && wide==-stage::displayPan(-pan,2),
+              "Energy field and object position used different pan scales");
+    }
+    check(stage::displayPan(0,4)==0 && stage::displayPan(1,4)==1 && stage::displayPan(.5f,2)>.65f,
+          "Spread should emphasise moderate pan and preserve the endpoints");
+    stage::DepthAxis axis{50,500};
+    stage::Object o; o.belowLoudestDb=-20; o.rmsDbfs=-50;
+    float relative=axis.width(stage::levelFraction(o,40));
+    float fixed=axis.width(stage::levelFraction(o,40,-10));
+    check(relative>fixed && relative<axis.maxWidth() &&
+          axis.x(0)-axis.maxWidth()/2>=axis.left && axis.x(1)+axis.maxWidth()/2<=axis.right,
+          "Level width must follow the reference and fit at either end of the depth scale");
 }
 void quietStereoDetail() {
     auto song=[](int n) {
@@ -252,7 +331,7 @@ void mapping() {
 }
 int main() {
     try {
-        spatial(); groupingAndLifetime(); spectralInterval(); timing(); visualTiming(); percussionHistory(); quietStereoDetail(); mapping();
+        spatial(); groupingAndLifetime(); spectralInterval(); harmonicsAndOverlap(); panAndLevelGeometry(); directionalShakerCue(); timing(); visualTiming(); percussionHistory(); quietStereoDetail(); mapping();
         std::cout<<"Passed stereo, spectral, level, tracking, silence, timing, lookahead and mapping checks.\n";
     } catch (const std::exception& ex) {std::cerr<<ex.what()<<"\n"; return 1;}
 }
