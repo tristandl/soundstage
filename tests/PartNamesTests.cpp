@@ -1,4 +1,4 @@
-#include "../src/app/PartNames.h"
+#include "../src/app/StableParts.h"
 #include <iostream>
 #include <numbers>
 #include <cmath>
@@ -43,6 +43,39 @@ void wholeSongSearch(bool mirror) {
     check(p.match(recurrence,shaker->sample).index==1 && !p.match(recurrence,shaker->sample).confirmed,
           "The passage must map back to a box across a fresh tracking pass");
     check(p.passage(0) && !p.passage(3),"The scan should recognise bass and leave an arbitrary name open");
+    // The display consumes timestamped raw observations; the tracker is free to
+    // renumber, split or lose the source without moving the instrument's box.
+    StableParts stable;
+    std::deque<stage::Frame> history;
+    const auto start=shaker->sample;
+    const auto tick=[&](std::int64_t t,const std::vector<stage::Object>& observations,int limit=6) {
+        history.push_back({t,observations});
+        auto boxes=stable.boxes(p,history,t,rate,1.0f,limit,1);
+        auto found=std::find_if(boxes.begin(),boxes.end(),[](const auto& o){return o.id==2;});
+        check(found!=boxes.end() && int(boxes.size())<=limit,"The shaker lost its reserved slot");
+        check(std::count_if(boxes.begin(),boxes.end(),[](const auto& o){return o.id==2;})==1,
+              "Multiple simultaneous matches duplicated the shaker");
+        check(found->pan==shaker->passage.pan && found->lowHz==shaker->passage.lowHz &&
+              found->highHz==shaker->passage.highHz && found->centreHz==shaker->passage.centreHz &&
+              stage::depth(*found,{})==stage::depth(shaker->passage,{}),"A hit moved the stable geometry");
+        return *found;
+    };
+    check(tick(start-480,{}).releasing,"An unseen source must start as a quiet outline");
+    auto hit=shaker->passage; hit.rmsDbfs=-24; hit.belowLoudestDb=-6;
+    auto weak=hit; weak.id+=18; weak.rmsDbfs=-47; weak.belowLoudestDb=-29; weak.pan*=.97f;
+    const auto active=tick(start,{weak,hit});
+    check(!active.releasing && active.rmsDbfs==-24,"Duplicate measurements must use the strongest level");
+    auto elsewhere=hit; elsewhere.pan=-hit.pan; elsewhere.rmsDbfs=-8;
+    const auto gap=tick(start+6000,{elsewhere},1);
+    check(!gap.releasing && gap.rmsDbfs==-120 && gap.displayMeter->absoluteDb<active.displayMeter->absoluteDb,
+          "A gap between hits should release the meter without claiming a current measurement");
+    auto paused=stable.boxes(p,history,start+6000,rate,1.f,1,1);
+    check(paused.front().displayMeter->absoluteDb==gap.displayMeter->absoluteDb,"A paused clock changed the meter");
+    check(tick(start+60000,{}).releasing,"A long dropout should leave an outline in place");
+    const auto replay=stable.boxes(p,history,start,rate,1.f,1,1);
+    check(replay.front().id==2 && replay.front().rmsDbfs==-24,"Seeking back failed to restore the original state");
+    stable.reset(); history.clear(); hit.id+=456;
+    check(!tick(start,{hit}).releasing,"Replaying a renumbered hit failed to reactivate its original position");
     p.edit("Shaker, Cabasa");
     check(!p.passage(0) && !p.passage(1),"Acoustically identical names must stay ambiguous");
     p.edit("Cabasa");

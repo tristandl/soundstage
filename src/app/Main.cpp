@@ -2,6 +2,7 @@
 #include "PartNameEditor.h"
 #include "PercussionView.h"
 #include "Stage.h"
+#include "StableParts.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,6 +13,8 @@ String timecode(double seconds) {
     auto ticks=std::max(0,int(std::floor(seconds*10)));
     return String(ticks/600)+":"+String((ticks/10)%60).paddedLeft('0',2)+"."+String(ticks%10);
 }
+
+const StringArray trackingModes{"Stable parts","Live tracking"};
 
 class Theme final : public LookAndFeel_V4 {
 public:
@@ -43,8 +46,10 @@ public:
         : mapping(stage.mapping),parts(stage.parts),cfg(c),sensitivity(sensitivityDial),reanalyse(std::move(apply)) {
         auto& m=mapping;
         section("Object stability");
+        choice("Bar positions",trackingModes,1,[this](int id) { mapping.stableParts=id==1; });
         slider("Hold time (s)",scene.holdSeconds,.25,4,.05);
         slider("Motion smoothing (s)",scene.motionSeconds,.04,1.5,.01);
+        sliders.back()->setTooltip("Smooths live tracking and the stereo energy layer. Stable parts keep their song positions.");
         section("Stage view");
         choice("Depth view",stageViews,1,[this](int id) {
             mapping.view=static_cast<StageView>(id);
@@ -112,6 +117,9 @@ public:
     }
     std::function<void()> onEditParts;
     void updatePartCount() { candidates.setButtonText("Edit "+String(parts.size())+" parts..."); }
+    void selectPositions(int id) {
+        for (auto& v:choices) if (v->getComponentID()=="Barpositions") v->setSelectedId(id,sendNotificationSync);
+    }
     void selectView(int id) {
         for (auto& v : choices) if (v->getComponentID()=="Depthview") v->setSelectedId(id,sendNotificationSync);
     }
@@ -257,6 +265,10 @@ public:
             if (!show) percussion.fullMix();
             resized(); repaint();
         };
+        addAndMakeVisible(positionMenu);
+        positionMenu.setName("Bar positions"); positionMenu.setScrollWheelEnabled(false);
+        positionMenu.addItemList(trackingModes,1); positionMenu.setSelectedId(1,dontSendNotification);
+        positionMenu.onChange=[this]{controls.selectPositions(positionMenu.getSelectedId());};
         addAndMakeVisible(viewMenu);
         viewMenu.setName("Stage view"); viewMenu.setScrollWheelEnabled(false);
         viewMenu.addItemList(stageViews,1); viewMenu.setSelectedId(int(stage.mapping.view),dontSendNotification);
@@ -266,7 +278,7 @@ public:
         viewport.setScrollOnDragMode(Viewport::ScrollOnDragMode::never);
         viewport.setScrollBarsShown(true,false); viewport.setScrollBarThickness(6);
         open.onClick=[this]{choose(false,false);}; reference.onClick=[this]{player.reference(); showFindings=false; percussion.fullMix(); clearSelection();};
-        play.onClick=[this]{player.toggle();}; restart.onClick=[this]{clearSelection(); player.seek(0);};
+        play.onClick=[this]{player.toggle();}; restart.onClick=[this]{seekOnTimeline(0);};
         tab.onClick=[this]{settings=!settings; updateTab(); resized(); repaint();};
         save.onClick=[this]{choose(true,true);}; recall.onClick=[this]{choose(true,false);};
         reset.onClick=[this]{applyPreset(defaults);};
@@ -281,8 +293,8 @@ public:
         timeline.setSliderStyle(Slider::LinearHorizontal); timeline.setTextBoxStyle(Slider::NoTextBox,false,0,0);
         timeline.setName("Playback position"); timeline.setRange(0,1,0);
         timeline.onDragStart=[this]{dragging=true;};
-        timeline.onDragEnd=[this]{dragging=false; clearSelection(); player.seek(player.duration()*timeline.getValue());};
-        timeline.onValueChange=[this]{if (!dragging) {clearSelection(); player.seek(player.duration()*timeline.getValue());}};
+        timeline.onDragEnd=[this]{dragging=false; seekOnTimeline(player.duration()*timeline.getValue());};
+        timeline.onValueChange=[this]{if (!dragging) {seekOnTimeline(player.duration()*timeline.getValue());}};
         play.setColour(TextButton::buttonColourId,ink::mint);
         play.setColour(TextButton::textColourOffId,ink::background);
         addAndMakeVisible(sensitivity);
@@ -306,7 +318,7 @@ public:
     ~MainView() override { stopTimer(); setLookAndFeel(nullptr); }
     bool keyPressed(const KeyPress& key) override {
         if (key.getKeyCode()==KeyPress::spaceKey) {player.toggle(); return true;}
-        if (key.getKeyCode()==KeyPress::homeKey) {clearSelection(); player.seek(0); return true;}
+        if (key.getKeyCode()==KeyPress::homeKey) {seekOnTimeline(0); return true;}
         if (key.getModifiers().isCommandDown() && key.getTextCharacter()=='o') {choose(false,false); return true;}
         return false;
     }
@@ -325,7 +337,10 @@ public:
         auto header=view.withHeight(39);
         header.removeFromRight(89);
         sensitivity.setBounds(header.removeFromRight(std::min(155,view.getWidth()/4)).reduced(2,4));
-        viewMenu.setBounds(header.withTrimmedRight(78).removeFromLeft(178).reduced(0,4));
+        auto menus=header.withTrimmedRight(78);
+        positionMenu.setVisible(menus.getWidth()>=289);
+        viewMenu.setBounds(menus.removeFromLeft(std::min(178,menus.getWidth()-(positionMenu.isVisible()?122:0))).reduced(0,4));
+        if (positionMenu.isVisible()) positionMenu.setBounds(menus.withTrimmedLeft(5).removeFromLeft(128).reduced(0,4));
         auto plot=view.withTrimmedTop(41);
         if (percussion.isVisible()) {
             percussion.setBounds(plot.removeFromBottom(std::clamp(int(plot.getHeight()*.42f),150,210)));
@@ -416,7 +431,7 @@ private:
         };
         auto pan=[](float x){return String(int(std::round(std::abs(x)*100)))+(std::abs(x)<.005?" C":x<0?" L":" R");};
         if (stage.mapping.labelMode==1) {
-            const auto guess=stage.parts.match(*o,stage.frame.sample);
+            const auto guess=stage.labelFor(*o);
             auto rr=area.removeFromTop(std::min(23.f,(sidebar.getHeight()-205.f)/13.f));
             ink::text(g,guess.confirmed ? "Part name" : "Instrument guess",rr.removeFromLeft(100),13,ink::muted);
             ink::text(g,guess.index>=0 ? stage.parts.name(guess.index)+(guess.confirmed ? "" : "?") : "Uncertain",
@@ -424,16 +439,16 @@ private:
         }
         row("Stereo balance",pan(o->pan));
         row("Stereo bounds",pan(o->left)+"  /  "+pan(o->right));
-        row("Smoothed "+String(roundToInt(config.coverage*100))+"% band",ink::frequency(o->lowHz)+" - "+ink::frequency(o->highHz));
-        row("RMS level",o->rmsDbfs<=-120 ? String::fromUTF8("−∞") : String(o->rmsDbfs,1)+" dBFS");
+        row(String(stage.mapping.stableParts ? "Scan " : "Smoothed ")+String(roundToInt(config.coverage*100))+"% band",ink::frequency(o->lowHz)+" - "+ink::frequency(o->highHz));
+        row("RMS level",o->rmsDbfs<=-120 ? (stage.mapping.stableParts ? String("No match now") : String::fromUTF8("−∞")) : String(o->rmsDbfs,1)+" dBFS");
         row("Relative to loudest",o->belowLoudestDb<=-120 ? String::fromUTF8("—") : String(o->belowLoudestDb,1)+" dB");
-        row("Tracking",o->releasing?"Held":o->trebleSide?"Treble region":"Active");
-        section("DEPTH ESTIMATE");
+        row("Tracking",stage.mapping.stableParts ? (o->releasing ? "Quiet outline" : o->rmsDbfs<=-120 ? "Between hits" : "Matched") : o->releasing?"Held":o->trebleSide?"Treble region":"Active");
+        section(stage.mapping.stableParts ? "SONG POSITION" : "DEPTH ESTIMATE");
         row("Near 0  /  far 1",String(stage.mappedDepth(*o),2));
         row("Reflection share",String(roundToInt(100*o->reflectedPower/std::max(1e-12f,o->directPower+o->reflectedPower)))+"%");
         row("Delay evidence",String(o->delayedEvidence,2));
         row("LF / HF loss",String(o->lowLoss,2)+"  /  "+String(o->highLoss,2));
-        section("STEREO EVIDENCE");
+        section(stage.mapping.stableParts ? "STEREO AT SCAN PASSAGE" : "STEREO EVIDENCE");
         row("Coherence",String(o->coherence,2));
         row("Side energy",String(roundToInt(100*o->sideFraction))+"%");
         row("Track confidence",String(roundToInt(100*o->confidence))+"%");
@@ -513,13 +528,15 @@ private:
         const auto previousCount=stage.frame.objects.size();
         const int previousSelection=stage.selection;
         player.pollDevice(); stage.sensitivity=sceneSettings.sensitivity; stage.frame=player.scene(sceneSettings,trimMs);
+        if (lastMapping.stableParts!=stage.mapping.stableParts) { clearSelection(); stable.reset(); }
         if (trackGeneration!=player.trackGeneration()) {
+            stable.reset();
             trackGeneration=player.trackGeneration();
             stage.parts.clearTrackIds(); stage.namesChanged(); listed.clear();
         }
         auto index=player.songIndex();
         if (index!=stage.parts.song()) {
-            clearSelection(); stage.parts.useSong(index); stage.namesChanged(); repaint();
+            clearSelection(); stable.reset(); stage.parts.useSong(index); stage.namesChanged(); repaint();
         }
         const int percent=player.scanProgress();
         findPart.setEnabled(percent<0 || bool(index));
@@ -529,8 +546,18 @@ private:
             showFindings=false; showSongParts();
         }
         if (percussion.isVisible()) percussion.update(stage.frame.sample);
-        if (focusPart>=0) followSongPart();
-        else if (!manualSelection && !selected() && !stage.frame.objects.empty()) {
+        stage.stableStatus.clear();
+        if (stage.mapping.stableParts) {
+            const int preferred=focusPart>=0 ? focusPart : manualSelection ? currentId-1 : -1;
+            stage.frame.objects=stable.boxes(stage.parts,player.measurements(),stage.frame.sample,
+                player.sampleRate(),sceneSettings.holdSeconds,sceneSettings.objectLimit(),preferred);
+            if (stage.frame.objects.empty()) {
+                stage.stableStatus=!index ? (percent<0 ? "Part scan unavailable" : "Scanning for recurring parts...")
+                                          : "No clear matches. Edit parts or choose Live tracking.";
+            }
+            if (focusPart>=0) currentId=focusPart+1;
+        } else if (focusPart>=0) followSongPart();
+        if (focusPart<0 && !manualSelection && !selected() && !stage.frame.objects.empty()) {
             auto best=std::max_element(stage.frame.objects.begin(),stage.frame.objects.end(),
                 [](const auto& a,const auto& b){return a.relativeDb<b.relativeDb;});
             currentId=best->id;
@@ -552,6 +579,10 @@ private:
                 listed=ids; selector.clear(dontSendNotification);
                 selector.addItem("Auto-select",autoSelect);
                 for (int id : ids) {
+                    if (stage.mapping.stableParts && id>0 && id<=stage.parts.size()) {
+                        selector.addItem(stage.parts.name(id-1)+"?",id);
+                        continue;
+                    }
                     auto label=stage.parts.assignedName(id);
                     if (label.isNotEmpty()) label+=" / ";
                     selector.addItem(id==surveyBox ? stage.following+"? (song scan)" : label+"Part "+String(id)+(selectionMissing && id==currentId?" (out of view)":""),id);
@@ -560,6 +591,7 @@ private:
             selector.setSelectedId(currentId,dontSendNotification);
         }
         stage.coverage=config.coverage;
+        positionMenu.setSelectedId(stage.mapping.stableParts?1:2,dontSendNotification);
         viewMenu.setSelectedId(int(stage.mapping.view),dontSendNotification);
         play.setButtonText(player.playing()?"Pause":"Play");
         play.setEnabled(player.duration()>0 && player.deviceError().isEmpty());
@@ -579,7 +611,8 @@ private:
         lastLookahead=config.lookaheadMs; lastFft=config.fftSize;
     }
     void namesChanged() {
-        if (focusPart>=0) clearSelection();
+        stable.reset();
+        if (focusPart>=0 || stage.mapping.stableParts) clearSelection();
         listed.clear();
         controls.updatePartCount();
         stage.namesChanged();
@@ -595,12 +628,12 @@ private:
         if (!part && stage.pinned && stage.pinned->id==currentId) part=&*stage.pinned;
         if (!part) return;
         currentId=part->id; manualSelection=true; stage.pinned=*part;
-        const auto match=stage.parts.match(*part,stage.frame.sample);
+        const auto match=stage.labelFor(*part);
         const auto current=match.index>=0 ? stage.parts.name(match.index) : String{};
         PartNameEditor::open(*this,stage.parts,part->id,current,
-            [safe=Component::SafePointer<MainView>(this),snapshot=*part,generation=trackGeneration](String name) {
+            [safe=Component::SafePointer<MainView>(this),snapshot=*part,live=!stage.mapping.stableParts,generation=trackGeneration](String name) {
                 if (!safe) return;
-                safe->stage.parts.assign(name,snapshot,snapshot.id!=surveyBox && generation==safe->player.trackGeneration());
+                safe->stage.parts.assign(name,snapshot,live && snapshot.id!=surveyBox && generation==safe->player.trackGeneration());
                 safe->namesChanged();
             });
     }
@@ -610,6 +643,10 @@ private:
     }
     void showError(String message) {
         AlertWindow::showMessageBoxAsync(MessageBoxIconType::WarningIcon,"Soundstage",message);
+    }
+    void seekOnTimeline(double seconds) {
+        if (!stage.mapping.stableParts) clearSelection();
+        player.seek(seconds);
     }
     void clearSelection() { focusPart=-1; stage.following.clear(); stage.pinned.reset(); currentId=0; manualSelection=false; listed.clear(); }
     void loadAudio(const File& file) {
@@ -633,6 +670,7 @@ private:
     Theme theme;
     Playback player;
     Stage stage;
+    StableParts stable;
     PercussionView percussion{player};
     TextButton findPart{"Scanning..."},editParts{"Edit parts..."},namePart{"Name..."};
     TextButton percussionButton{"Find percussion"};
@@ -643,7 +681,7 @@ private:
     Controls controls; Viewport viewport;
     TextButton open{"Open file..."},play{"Play"},restart{"Restart"},tab{"Controls"},save{"Save..."},recall{"Load..."},reset{"Reset"},
                reference{"Reference mix"};
-    Slider timeline; ComboBox selector,viewMenu;
+    Slider timeline; ComboBox selector,viewMenu,positionMenu;
     Rectangle<int> sidebar,view,transport;
     static constexpr int autoSelect=std::numeric_limits<int>::max();
     bool manualSelection{},selectionMissing{},dragging{},settings{},loadingPreset{};

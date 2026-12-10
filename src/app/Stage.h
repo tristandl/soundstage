@@ -25,7 +25,7 @@ struct Mapping {
     float panSpread=2.f;
     int energyLayer=1, labelMode=1;
     StageView view = StageView::frequency;
-    bool frequencyStripe=true;
+    bool frequencyStripe=true,stableParts=true;
     bool peakCentre{}, customHeight{}, fixedReference{};
     bool operator==(const Mapping&) const = default;
 };
@@ -40,6 +40,11 @@ public:
     juce::String following;
     std::optional<stage::Object> pinned;
     std::function<void(int)> onSelect;
+    PartNames::Match labelFor(const stage::Object& o) const {
+        if (mapping.stableParts && o.id>0 && o.id<=parts.size()) return {o.id-1,1,false};
+        return parts.match(o,frame.sample);
+    }
+    juce::String stableStatus;
     void paint(juce::Graphics&) override;
     void mouseDown(const juce::MouseEvent&) override;
     float mappedDepth(const stage::Object&) const;

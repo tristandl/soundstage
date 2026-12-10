@@ -269,12 +269,15 @@ void Stage::paint(juce::Graphics& g) {
                 if (stage::bandVisible(o.spectrum[i],peak)) ++overlap[i];
         }
         glyphs.push_back({obj,bar,project(0,20,depth).withX(atDepth(bar.getCentre(),z,depth).x),depth,z,
-                          stage::opacity(o,mapping.opacityFloor,mapping.dynamicRange,mapping.opacityCurve,reference),pt,left.x,right.x,parts.match(o,frame.sample)});
+                          stage::opacity(o,mapping.opacityFloor,mapping.dynamicRange,mapping.opacityCurve,reference),pt,left.x,right.x,labelFor(o)});
     }
+    if (!stableStatus.isEmpty() && (!plane || mapping.energyLayer!=2))
+        ink::text(g,stableStatus,{x0,y0,w,h},14,ink::paper,juce::Justification::centred);
     if (perspective && mapping.shadowStrength>0) {
         juce::Graphics::ScopedSaveState save(g);
         g.reduceClipRegion(floor);
         for (const auto& glyph : glyphs) {
+            if (mapping.stableParts && glyph.object->releasing) continue;
             const auto& bar=glyph.bar;
             const float scale=1-glyph.depth*mapping.perspective;
             const float shadowH=scale*(5.f+8.f*std::sin(pitch));
@@ -301,7 +304,7 @@ void Stage::paint(juce::Graphics& g) {
     if (!order.empty()) {
         const auto core=mapping.customHeight ? juce::String("Solid  custom height")
             : "Solid  "+juce::String(juce::roundToInt(coverage*100))+"% energy";
-        const auto key=core+"     Bands  quieter energy"+(levelView ? "" : "     Whiskers  stereo extent");
+        const auto key=core+"     Bands  quieter energy"+(mapping.stableParts ? "     Outline  no recent match" : levelView ? "" : "     Whiskers  stereo extent");
         ink::text(g,key,{x0,4,w,19},11,ink::muted);
     }
     hits.clear();
@@ -319,6 +322,12 @@ void Stage::paint(juce::Graphics& g) {
             const auto edge=ink::paper.withAlpha(.65f*o.presence);
             for (const auto x : {bracket.getX(),bracket.getRight()})
                 line({x,bracket.getCentreY()-3},{x,bracket.getCentreY()+3},edge);
+        }
+        if (mapping.stableParts && o.releasing) {
+            g.setColour(c.withAlpha(.45f));
+            g.drawRoundedRectangle(bar,2,1.f);
+            juce::Path hit; hit.addRectangle(bar.expanded(3)); hits.emplace_back(o.id,std::move(hit));
+            continue;
         }
         if (!levelView && glyph.extentRight-glyph.extentLeft>bar.getWidth()+2) {
             const float y=std::clamp(glyph.balance.y,bar.getY(),bar.getBottom());
@@ -403,7 +412,7 @@ void Stage::paint(juce::Graphics& g) {
             Rect box(x,std::clamp(glyph.bar.getY()-16+shift,y0,y1-17),tw,17);
             if (std::any_of(tags.begin(),tags.end(),[&](Rect r){return r.expanded(2).intersects(box);})) continue;
             const auto tint=ink::colour(o.id);
-            const float alpha=.85f*o.presence;
+            const float alpha=mapping.stableParts && o.releasing ? .62f : .85f*o.presence;
             const auto anchor=Point(glyph.balance.x,std::clamp(glyph.balance.y,glyph.bar.getY(),glyph.bar.getBottom()));
             line(anchor,box.getConstrainedPoint(anchor),tint.withAlpha(.55f*alpha));
             g.setColour(ink::background.withAlpha(alpha)); g.fillRoundedRectangle(box,3);
@@ -422,11 +431,12 @@ void Stage::paint(juce::Graphics& g) {
         const bool missing=std::none_of(order.begin(),order.end(),[&](auto* o){return o->id==pinned->id;});
         const bool held=missing || pinned->releasing;
         juce::String label="Part "+juce::String(pinned->id);
-        const auto match=parts.match(*pinned,frame.sample);
+        const auto match=labelFor(*pinned);
         if (mapping.labelMode==1 && match.index>=0)
             label=parts.name(match.index)+(match.confirmed ? "  " : "?  ")+label;
         if (following.isNotEmpty()) label=following+"?";
-        if (held) label+=missing ? "  last seen" : "  held";
+        if (mapping.stableParts && mapping.labelMode==1 && match.index>=0) label=parts.name(match.index)+"?";
+        if (held) label+=mapping.stableParts ? "  quiet" : missing ? "  last seen" : "  held";
         const float tagWidth=std::min(w,16+label.length()*7.f);
         auto tag=juce::Rectangle<float>(std::clamp(anchor.x+12,x0,x1-tagWidth),
                                        std::clamp(anchor.y-27,y0,y1-21),tagWidth,20);

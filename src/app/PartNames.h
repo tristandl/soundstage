@@ -22,6 +22,9 @@ public:
     void clearTrackIds();
     juce::String assignedName(int track) const;
     Match match(const stage::Object&,std::int64_t sample=-1) const;
+    SongSuggestions::Match measuredMatch(const stage::Object& o,std::int64_t sample) const {
+        return index ? suggestions.match(o,*index,sample) : SongSuggestions::Match{};
+    }
     juce::var save() const;
     bool restore(const juce::var& list, const juce::var& legacyMask);
 private:

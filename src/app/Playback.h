@@ -22,6 +22,7 @@ public:
     std::shared_ptr<const stage::SongIndex> songIndex() const;
     int scanProgress() const { return scanPercent.load(); }
     void scanSong();
+    const auto& measurements() const { return recent; }
     const stage::Frame* measuredFrame(std::int64_t pictureSample) const;
     void pollDevice();
     double position() const;
