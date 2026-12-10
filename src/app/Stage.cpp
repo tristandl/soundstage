@@ -367,6 +367,23 @@ void Stage::paint(juce::Graphics& g) {
     }
     // Lay out short callouts after painting the bars so a nearer face cannot
     // cover their text. Prioritise the selected part, then the near ones.
+    // Name the best visible match per candidate. Honour a pin, then prefer
+    // audible tracks and keep an incumbent when two cue scores are close.
+    std::array<int,stage::instrumentNames.size()> nextLabels{};
+    std::array<float,stage::instrumentNames.size()> bestScores{};
+    for (const auto& glyph : glyphs) {
+        const auto& o=*glyph.object;
+        const int match=stage::suggestedInstrument(o.instrumentScores,mapping.candidates,o.previousInstrument);
+        if (match<0) continue;
+        float score=o.instrumentScores[size_t(match)]*o.presence+(o.releasing ? 0.f : 1.f);
+        if (labelTracks[size_t(match)]==o.id) score+=.09f;
+        if (pinned && pinned->id==o.id) score+=3;
+        if (score>bestScores[size_t(match)]) {
+            bestScores[size_t(match)]=score;
+            nextLabels[size_t(match)]=o.id;
+        }
+    }
+    labelTracks=nextLabels;
     std::vector<Rect> tags;
     auto paintLabel=[&](const Glyph& glyph) {
         const auto& o=*glyph.object;
@@ -374,8 +391,8 @@ void Stage::paint(juce::Graphics& g) {
         const int match=stage::suggestedInstrument(o.instrumentScores,mapping.candidates,o.previousInstrument);
         juce::String name;
         if (mapping.labelMode==2) name="Part "+juce::String(o.id);
-        else if (match>=0) name=juce::String(stage::instrumentNames[size_t(match)])+"?";
-        else if (o.trebleSide) name=o.trebleSide<0 ? "L treble" : "R treble";
+        else if (match>=0 && labelTracks[size_t(match)]==o.id) name=juce::String(stage::instrumentNames[size_t(match)])+"?";
+        else if (match<0 && o.trebleSide) name=o.trebleSide<0 ? "L treble" : "R treble";
         else name="#"+juce::String(o.id);
         const float tw=12.f+7.f*name.length();
         const float x=std::clamp(glyph.balance.x+9,x0,x1-tw);

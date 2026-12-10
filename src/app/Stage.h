@@ -41,5 +41,6 @@ public:
     void mouseDown(const juce::MouseEvent&) override;
     float mappedDepth(const stage::Object&) const;
 private:
+    std::array<int,stage::instrumentNames.size()> labelTracks{};
     std::vector<std::pair<int,juce::Path>> hits;
 };
