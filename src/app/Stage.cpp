@@ -241,6 +241,7 @@ void Stage::paint(juce::Graphics& g) {
         float depth, frontDepth, alpha;
         juce::Point<float> balance;
         float extentLeft,extentRight;
+        PartNames::Match match;
     };
     std::vector<Glyph> glyphs;
     std::array<int,stage::frequencyBands> overlap{};
@@ -268,7 +269,7 @@ void Stage::paint(juce::Graphics& g) {
                 if (stage::bandVisible(o.spectrum[i],peak)) ++overlap[i];
         }
         glyphs.push_back({obj,bar,project(0,20,depth).withX(atDepth(bar.getCentre(),z,depth).x),depth,z,
-                          stage::opacity(o,mapping.opacityFloor,mapping.dynamicRange,mapping.opacityCurve,reference),pt,left.x,right.x});
+                          stage::opacity(o,mapping.opacityFloor,mapping.dynamicRange,mapping.opacityCurve,reference),pt,left.x,right.x,parts.match(o)});
     }
     if (perspective && mapping.shadowStrength>0) {
         juce::Graphics::ScopedSaveState save(g);
@@ -369,15 +370,17 @@ void Stage::paint(juce::Graphics& g) {
     // cover their text. Prioritise the selected part, then the near ones.
     // Name the best visible match per candidate. Honour a pin, then prefer
     // audible tracks and keep an incumbent when two cue scores are close.
-    std::array<int,stage::instrumentNames.size()> nextLabels{};
-    std::array<float,stage::instrumentNames.size()> bestScores{};
+    std::vector<int> nextLabels(size_t(parts.size()),0);
+    labelTracks.resize(nextLabels.size());
+    std::vector<float> bestScores(nextLabels.size(),0.f);
     for (const auto& glyph : glyphs) {
         const auto& o=*glyph.object;
-        const int match=stage::suggestedInstrument(o.instrumentScores,mapping.candidates,o.previousInstrument);
+        const int match=glyph.match.index;
         if (match<0) continue;
-        float score=o.instrumentScores[size_t(match)]*o.presence+(o.releasing ? 0.f : 1.f);
+        float score=glyph.match.score*o.presence+(o.releasing ? 0.f : 1.f);
         if (labelTracks[size_t(match)]==o.id) score+=.09f;
         if (pinned && pinned->id==o.id) score+=3;
+        if (glyph.match.confirmed) score+=6;
         if (score>bestScores[size_t(match)]) {
             bestScores[size_t(match)]=score;
             nextLabels[size_t(match)]=o.id;
@@ -388,13 +391,13 @@ void Stage::paint(juce::Graphics& g) {
     auto paintLabel=[&](const Glyph& glyph) {
         const auto& o=*glyph.object;
         if (mapping.labelMode==3 || (pinned && pinned->id==o.id)) return;
-        const int match=stage::suggestedInstrument(o.instrumentScores,mapping.candidates,o.previousInstrument);
+        const int match=glyph.match.index;
         juce::String name;
         if (mapping.labelMode==2) name="Part "+juce::String(o.id);
-        else if (match>=0 && labelTracks[size_t(match)]==o.id) name=juce::String(stage::instrumentNames[size_t(match)])+"?";
+        else if (match>=0 && labelTracks[size_t(match)]==o.id) name=parts.name(match)+(glyph.match.confirmed ? "" : "?");
         else if (match<0 && o.trebleSide) name=o.trebleSide<0 ? "L treble" : "R treble";
         else name="#"+juce::String(o.id);
-        const float tw=12.f+7.f*name.length();
+        const float tw=std::min(w,12.f+7.f*name.length());
         const float x=std::clamp(glyph.balance.x+9,x0,x1-tw);
         for (float shift : {0.f,-21.f,21.f,-42.f,42.f,-63.f,63.f}) {
             Rect box(x,std::clamp(glyph.bar.getY()-16+shift,y0,y1-17),tw,17);
@@ -419,10 +422,11 @@ void Stage::paint(juce::Graphics& g) {
         const bool missing=std::none_of(order.begin(),order.end(),[&](auto* o){return o->id==pinned->id;});
         const bool held=missing || pinned->releasing;
         juce::String label="Part "+juce::String(pinned->id);
-        const int match=stage::suggestedInstrument(pinned->instrumentScores,mapping.candidates,pinned->previousInstrument);
-        if (mapping.labelMode==1 && match>=0) label=juce::String(stage::instrumentNames[size_t(match)])+"?  "+label;
+        const auto match=parts.match(*pinned);
+        if (mapping.labelMode==1 && match.index>=0)
+            label=parts.name(match.index)+(match.confirmed ? "  " : "?  ")+label;
         if (held) label+=missing ? "  last seen" : "  held";
-        const float tagWidth=16+label.length()*7.f;
+        const float tagWidth=std::min(w,16+label.length()*7.f);
         auto tag=juce::Rectangle<float>(std::clamp(anchor.x+12,x0,x1-tagWidth),
                                        std::clamp(anchor.y-27,y0,y1-21),tagWidth,20);
         auto colour=held ? ink::muted : ink::colour(pinned->id);

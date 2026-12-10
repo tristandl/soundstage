@@ -28,6 +28,7 @@ public:
     bool isReference() const { return demo; }
     const juce::String& deviceError() const { return deviceMessage; }
     stage::Frame scene(const stage::SceneSettings&, double trimMs=0);
+    uint64_t trackGeneration() const { return sceneGeneration; }
     bool hasDeviceTimestamp() const { return timestamped.load(); }
     double frameAgeMs() const { return sceneAge; }
     void listenToBand(int band,int channel);
@@ -79,6 +80,7 @@ private:
     // Owned by the message thread. Replay recent measurements when a listener
     // changes a display control, including while paused.
     std::deque<stage::Frame> recent;
+    uint64_t sceneGeneration{};
     stage::DisplayScene displayScene;
     stage::SceneSettings sceneSettings;
     std::deque<stage::Frame> rendered;

@@ -1,5 +1,5 @@
 #pragma once
-#include "../core/Analysis.h"
+#include "PartNames.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <functional>
 
@@ -23,7 +23,7 @@ struct Mapping {
     float opacityFloor = .16f, dynamicRange = 42, opacityCurve = 1.0f;
     float haze=.85f, referenceDbfs=-10;
     float panSpread=2.f;
-    int energyLayer=1, labelMode=1, candidates=stage::allInstruments;
+    int energyLayer=1, labelMode=1;
     StageView view = StageView::frequency;
     bool frequencyStripe=true;
     bool peakCentre{}, customHeight{}, fixedReference{};
@@ -32,6 +32,8 @@ struct Mapping {
 class Stage final : public juce::Component {
 public:
     Mapping mapping;
+    PartNames parts;
+    void namesChanged() { labelTracks.clear(); repaint(); }
     stage::Frame frame;
     float coverage=.80f, sensitivity=50;
     int selection = 0;
@@ -41,6 +43,6 @@ public:
     void mouseDown(const juce::MouseEvent&) override;
     float mappedDepth(const stage::Object&) const;
 private:
-    std::array<int,stage::instrumentNames.size()> labelTracks{};
+    std::vector<int> labelTracks;
     std::vector<std::pair<int,juce::Path>> hits;
 };

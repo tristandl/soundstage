@@ -204,6 +204,7 @@ void Playback::startAnalysis(double seconds) {
     { std::lock_guard lock(frameMutex); frames.clear(); sceneResetPending = false; }
     rendered.clear();
     recent.clear(); sceneAge=0;
+    ++sceneGeneration;
     displayScene = stage::DisplayScene(sceneSettings);
     viewStart = std::llround(seconds*fileRate);
     costMs = 0;
@@ -275,6 +276,7 @@ stage::Frame Playback::scene(const stage::SceneSettings& settings,double trimMs)
     if (reset) recent.clear();
     if (reset || settings != sceneSettings) {
         sceneSettings=settings;
+        ++sceneGeneration;
         displayScene=stage::DisplayScene(settings);
         rendered.clear();
         for (const auto& frame : recent) rendered.push_back(displayScene.advance(frame,fileRate));

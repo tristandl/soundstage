@@ -1,4 +1,5 @@
 #include "Playback.h"
+#include "PartNameEditor.h"
 #include "PercussionView.h"
 #include "Stage.h"
 #include <algorithm>
@@ -38,8 +39,9 @@ public:
 };
 class Controls final : public Component {
 public:
-    Controls(Mapping& m,stage::Config& c,stage::SceneSettings& scene,Slider& sensitivityDial,float& trimMs,std::function<void()> apply)
-        : mapping(m),cfg(c),sensitivity(sensitivityDial),reanalyse(std::move(apply)) {
+    Controls(Stage& stage,stage::Config& c,stage::SceneSettings& scene,Slider& sensitivityDial,float& trimMs,std::function<void()> apply)
+        : mapping(stage.mapping),parts(stage.parts),cfg(c),sensitivity(sensitivityDial),reanalyse(std::move(apply)) {
+        auto& m=mapping;
         section("Object stability");
         slider("Hold time (s)",scene.holdSeconds,.25,4,.05);
         slider("Motion smoothing (s)",scene.motionSeconds,.04,1.5,.01);
@@ -58,20 +60,9 @@ public:
         choice("Box labels",{"Suggestions","Part numbers","Off"},1,[this](int id) {
             mapping.labelMode=id; refreshControls();
         });
-        candidates.setName("Instrument candidates"); candidates.setSize(250,26);
-        candidates.onClick=[this] {
-            PopupMenu menu;
-            for (size_t i=0;i<stage::instrumentNames.size();++i) {
-                String name=stage::instrumentNames[i];
-                if (i==size_t(stage::Instrument::handDrum)) name+=" (sabar / bongo)";
-                menu.addItem(int(i)+1,name,true,(mapping.candidates & (1<<i))!=0);
-            }
-            menu.showMenuAsync(PopupMenu::Options().withTargetComponent(&candidates),
-                [safe=Component::SafePointer<Controls>(this)](int id){
-                    if (safe && id>0) { safe->mapping.candidates^=1<<(id-1); safe->refreshControls(); }
-                });
-        };
-        rows.push_back({"Candidates in this mix",&candidates});
+        candidates.setName("Edit parts in this mix"); candidates.setSize(250,26);
+        candidates.onClick=[this]{if (onEditParts) onEditParts();};
+        rows.push_back({"Parts in this mix",&candidates});
         addAndMakeVisible(candidates);
         section("Playback sync");
         slider("Picture advance (ms)",trimMs,-500,500,5);
@@ -119,12 +110,14 @@ public:
         setSize(265,1);
         refreshControls();
     }
+    std::function<void()> onEditParts;
+    void updatePartCount() { candidates.setButtonText("Edit "+String(parts.size())+" parts..."); }
     void selectView(int id) {
         for (auto& v : choices) if (v->getComponentID()=="Depthview") v->setSelectedId(id,sendNotificationSync);
     }
     var preset() const {
         auto* obj=new DynamicObject;
-        obj->setProperty("InstrumentCandidates",mapping.candidates);
+        obj->setProperty("Parts",parts.save());
         obj->setProperty("Sensitivity",sensitivity.getValue());
         for (auto& v : sliders) obj->setProperty(v->getComponentID(),v->getValue());
         for (auto& v : choices) obj->setProperty(v->getComponentID(),v->getSelectedId());
@@ -134,9 +127,9 @@ public:
         auto* obj=data.getDynamicObject();
         if (!obj) return false;
         bool any=false;
-        auto mask=obj->getProperty("InstrumentCandidates");
-        if (mask.isInt() && int(mask)>=0 && int(mask)<=stage::allInstruments) {
-            mapping.candidates=int(mask); refreshControls(); any=true;
+        if (obj->hasProperty("Parts") || obj->hasProperty("InstrumentCandidates")) {
+            if (!parts.restore(obj->getProperty("Parts"),obj->getProperty("InstrumentCandidates"))) return false;
+            updatePartCount(); any=true;
         }
         if (obj->hasProperty("Sensitivity")) {
             auto value=obj->getProperty("Sensitivity");
@@ -196,10 +189,7 @@ private:
         return true;
     }
     void refreshControls() {
-        int count=0;
-        for (size_t i=0;i<stage::instrumentNames.size();++i)
-            if (mapping.candidates & (1<<i)) ++count;
-        candidates.setButtonText(String(count)+" candidates...");
+        updatePartCount();
         int top=2;
         for (auto& row : rows) {
             const bool visible=relevant(row);
@@ -237,7 +227,7 @@ private:
     }
     const std::array<int,5> budgets{0,100,200,500,1000};
     TextButton candidates;
-    Mapping& mapping; stage::Config& cfg; Slider& sensitivity;
+    Mapping& mapping; PartNames& parts; stage::Config& cfg; Slider& sensitivity;
     std::function<void()> reanalyse;
     std::vector<std::unique_ptr<Slider>> sliders;
     std::vector<std::unique_ptr<ComboBox>> choices;
@@ -246,12 +236,17 @@ private:
 
 class MainView final : public Component,private Timer,public FileDragAndDropTarget {
 public:
-    explicit MainView(const File& initial) : controls(stage.mapping,config,sceneSettings,sensitivity,trimMs,[this]{
+    explicit MainView(const File& initial) : controls(stage,config,sceneSettings,sensitivity,trimMs,[this]{
             if (!loadingPreset && player.configure(config)) clearSelection();
         }) {
         setLookAndFeel(&theme); setWantsKeyboardFocus(true);
         for (auto* b : std::array<TextButton*,8>{&open,&play,&restart,&tab,&save,&recall,&reset,&reference})
             addAndMakeVisible(*b);
+        addAndMakeVisible(editParts); addAndMakeVisible(namePart);
+        controls.onEditParts=[this]{editPartList();};
+        editParts.onClick=controls.onEditParts;
+        namePart.onClick=[this]{assignPartName();};
+        namePart.setTooltip("Name this box and use its sound for future suggestions");
         addAndMakeVisible(percussionButton); addChildComponent(percussion);
         percussionButton.onClick=[this] {
             const bool show=!percussion.isVisible();
@@ -320,6 +315,7 @@ public:
         open.setBounds(head.removeFromRight(92).withSizeKeepingCentre(92,34));
         head.removeFromRight(8); reference.setBounds(head.removeFromRight(115).withSizeKeepingCentre(115,34));
         head.removeFromRight(8); percussionButton.setBounds(head.removeFromRight(128).withSizeKeepingCentre(128,34));
+        head.removeFromRight(8); editParts.setBounds(head.removeFromRight(94).withSizeKeepingCentre(94,34));
         r.removeFromBottom(37); transport=r.removeFromBottom(84); r.removeFromBottom(12);
         sidebar=r.removeFromRight(std::clamp(int(.28f*getWidth()),252,320)); r.removeFromRight(12);
         view=r;
@@ -334,7 +330,9 @@ public:
         }
         stage.setBounds(plot); auto side=sidebar.reduced(14);
         auto row=side.removeFromTop(29); tab.setBounds(row.removeFromRight(82)); side.removeFromTop(13);
-        selector.setBounds(side.removeFromTop(29));
+        auto selectionRow=side.removeFromTop(29);
+        namePart.setBounds(selectionRow.removeFromRight(70)); selectionRow.removeFromRight(4);
+        selector.setBounds(selectionRow);
         auto full=sidebar.reduced(12).withTrimmedTop(45);
         auto foot=full.removeFromBottom(29);
         int buttonWidth=(foot.getWidth()-10)/3;
@@ -410,8 +408,11 @@ private:
         };
         auto pan=[](float x){return String(int(std::round(std::abs(x)*100)))+(std::abs(x)<.005?" C":x<0?" L":" R");};
         if (stage.mapping.labelMode==1) {
-            const int guess=stage::suggestedInstrument(o->instrumentScores,stage.mapping.candidates,o->previousInstrument);
-            row("Instrument guess",guess>=0 ? String(stage::instrumentNames[size_t(guess)])+"?" : "Uncertain");
+            const auto guess=stage.parts.match(*o);
+            auto rr=area.removeFromTop(std::min(23.f,(sidebar.getHeight()-205.f)/13.f));
+            ink::text(g,guess.confirmed ? "Part name" : "Instrument guess",rr.removeFromLeft(100),13,ink::muted);
+            ink::text(g,guess.index>=0 ? stage.parts.name(guess.index)+(guess.confirmed ? "" : "?") : "Uncertain",
+                      rr,13,ink::paper,Justification::centredRight);
         }
         row("Stereo balance",pan(o->pan));
         row("Stereo bounds",pan(o->left)+"  /  "+pan(o->right));
@@ -431,7 +432,7 @@ private:
     }
     void updateTab() {
         tab.setButtonText(settings?"Inspector":"Controls");
-        viewport.setVisible(settings); selector.setVisible(!settings);
+        viewport.setVisible(settings); selector.setVisible(!settings); namePart.setVisible(!settings);
         for (auto* b : {&save,&recall,&reset}) b->setVisible(settings);
     }
     void timerCallback() override {
@@ -439,6 +440,10 @@ private:
         const auto previousCount=stage.frame.objects.size();
         const int previousSelection=stage.selection;
         player.pollDevice(); stage.sensitivity=sceneSettings.sensitivity; stage.frame=player.scene(sceneSettings,trimMs);
+        if (trackGeneration!=player.trackGeneration()) {
+            trackGeneration=player.trackGeneration();
+            stage.parts.clearTrackIds(); stage.namesChanged(); listed.clear();
+        }
         if (percussion.isVisible()) percussion.update(stage.frame.sample);
         if (!manualSelection && !selected() && !stage.frame.objects.empty()) {
             auto best=std::max_element(stage.frame.objects.begin(),stage.frame.objects.end(),
@@ -450,6 +455,7 @@ private:
             if (const auto* part=selected()) stage.pinned=*part;
         } else stage.pinned.reset();
         stage.selection=currentId; selector.setEnabled(!energyOnly());
+        namePart.setEnabled(!energyOnly() && (selected()!=nullptr || stage.pinned.has_value()));
         if (!selector.isPopupActive()) {
             std::vector<int> ids;
             for (auto& o : stage.frame.objects) ids.push_back(o.id);
@@ -458,7 +464,11 @@ private:
                 selectionMissing=manualSelection && !selected();
                 listed=ids; selector.clear(dontSendNotification);
                 selector.addItem("Auto-select",autoSelect);
-                for (int id : ids) selector.addItem("Part "+String(id)+(selectionMissing && id==currentId?" (out of view)":""),id);
+                for (int id : ids) {
+                    auto label=stage.parts.assignedName(id);
+                    if (label.isNotEmpty()) label+=" / ";
+                    selector.addItem(label+"Part "+String(id)+(selectionMissing && id==currentId?" (out of view)":""),id);
+                }
             }
             selector.setSelectedId(currentId,dontSendNotification);
         }
@@ -481,9 +491,34 @@ private:
         lastTitle=player.title(); lastDeviceError=player.deviceError();
         lastLookahead=config.lookaheadMs; lastFft=config.fftSize;
     }
+    void namesChanged() {
+        listed.clear();
+        controls.updatePartCount();
+        stage.namesChanged();
+        repaint();
+    }
+    void editPartList() {
+        PartNameEditor::open(*this,stage.parts,0,{},[safe=Component::SafePointer<MainView>(this)](String text) {
+            if (safe) { safe->stage.parts.edit(text); safe->namesChanged(); }
+        });
+    }
+    void assignPartName() {
+        const auto* part=selected();
+        if (!part && stage.pinned && stage.pinned->id==currentId) part=&*stage.pinned;
+        if (!part) return;
+        currentId=part->id; manualSelection=true; stage.pinned=*part;
+        const auto match=stage.parts.match(*part);
+        const auto current=match.index>=0 ? stage.parts.name(match.index) : String{};
+        PartNameEditor::open(*this,stage.parts,part->id,current,
+            [safe=Component::SafePointer<MainView>(this),snapshot=*part,generation=trackGeneration](String name) {
+                if (!safe) return;
+                safe->stage.parts.assign(name,snapshot,generation==safe->player.trackGeneration());
+                safe->namesChanged();
+            });
+    }
     void applyPreset(const var& value) {
         loadingPreset=true; bool ok=controls.restore(value); loadingPreset=false;
-        if (ok) { if (player.configure(config)) clearSelection(); } else showError("The file contains no recognised settings.");
+        if (ok) { if (player.configure(config)) clearSelection(); namesChanged(); } else showError("Could not read the settings in this preset.");
     }
     void showError(String message) {
         AlertWindow::showMessageBoxAsync(MessageBoxIconType::WarningIcon,"Soundstage",message);
@@ -511,6 +546,7 @@ private:
     Playback player;
     Stage stage;
     PercussionView percussion{player};
+    TextButton editParts{"Edit parts..."},namePart{"Name..."};
     TextButton percussionButton{"Find percussion"};
     stage::Config config;
     stage::SceneSettings sceneSettings, lastSceneSettings;
@@ -523,6 +559,7 @@ private:
     Rectangle<int> sidebar,view,transport;
     static constexpr int autoSelect=std::numeric_limits<int>::max();
     bool manualSelection{},selectionMissing{},dragging{},settings{},loadingPreset{};
+    uint64_t trackGeneration{};
     int currentId{},lagMs{},lastTimeTick{-1},lastLookahead{-1},lastFft{-1};
     bool lastPlaying{};
     Mapping lastMapping;
