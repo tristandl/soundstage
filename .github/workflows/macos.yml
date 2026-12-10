@@ -4,6 +4,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      notarize:
+        description: Create an Apple-notarized download from main
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,8 +33,15 @@ jobs:
           lipo "$app/Contents/MacOS/Soundstage" -verify_arch arm64
           codesign --force --deep --sign - "$app"
           codesign --verify --strict --deep "$app"
-          "$app/Contents/MacOS/Soundstage" assets/reference.wav &
+          tools/run-mac assets/reference.wav &
           app_pid=$!
+          # The launcher execs the GUI after the incremental build completes.
+          for attempt in {1..60}; do
+            kill -0 "$app_pid"
+            [[ "$(ps -ww -p "$app_pid" -o comm=)" == *Soundstage ]] && break
+            sleep 1
+          done
+          [[ "$(ps -ww -p "$app_pid" -o comm=)" == *Soundstage ]]
           sleep 3
           kill -0 "$app_pid"
           kill -TERM "$app_pid"
@@ -38,4 +50,34 @@ jobs:
         with:
           name: Soundstage-macOS-arm64
           path: Soundstage-arm64.zip
+          if-no-files-found: error
+
+  notarize:
+    name: Notarize Mac download
+    needs: build
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.notarize) ||
+       (github.event_name == 'push' && vars.NOTARIZE_MAIN_BUILDS == 'true'))
+    runs-on: macos-15
+    environment: macos-signing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Soundstage-macOS-arm64
+      - name: Sign, notarize and staple
+        env:
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: tools/notarize-mac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Soundstage-macOS-arm64-notarized
+          path: Soundstage-arm64-notarized.zip
           if-no-files-found: error

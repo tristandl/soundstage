@@ -8,18 +8,33 @@ Estimated distance softens the edges and shifts the colour toward grey. It does 
 
 ## Run on an Apple Silicon Mac
 
-The **Apple Silicon standalone** workflow builds an arm64 application for macOS 13 and newer. When a run succeeds, download its **Soundstage-macOS-arm64** artifact, extract the application archive, and open **Soundstage.app**. The development bundle uses an ad hoc signature. [GitHub Actions builds](https://github.com/tristandl/soundstage/actions/workflows/macos.yml)
-
-To build locally, install Apple's command-line developer tools and CMake 3.22 or later. The first configure downloads the pinned JUCE 8.0.6 source archive and verifies its checksum.
+For frequent testing, build from a Git checkout on the Mac where you listen. Install Apple’s command-line developer tools (`xcode-select --install`) and CMake 3.22 or later once. If you use Homebrew, `brew install cmake` supplies CMake. Run the launcher from the repo directory.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
-cmake --build build --config Release --parallel 3
-ctest --test-dir build -C Release --output-on-failure
-open build/Soundstage_artefacts/Release/Soundstage.app
+./tools/run-mac
 ```
 
-For an existing JUCE 8.0.6 checkout, pass `-DFETCHCONTENT_SOURCE_DIR_JUCE=/path/to/JUCE` at configure time. JUCE is a separately licensed dependency. [JUCE licence](https://github.com/juce-framework/JUCE/blob/8.0.6/LICENSE.md)
+The first run downloads the pinned JUCE 8.0.6 source, verifies its checksum and builds Soundstage. Later runs reuse the build directory and recompile changed code. Quit Soundstage when you finish testing. To try a build that was pushed to GitHub, use `git pull --ff-only && ./tools/run-mac`. A locally compiled app can launch directly. This workflow works without an Apple Developer membership.
+
+For an existing JUCE 8.0.6 checkout, pass `-DFETCHCONTENT_SOURCE_DIR_JUCE=/path/to/JUCE` when first configuring CMake. To run the test suite locally, use `cmake --build build --config Release --parallel 3` followed by `ctest --test-dir build -C Release --output-on-failure`. [JUCE licence](https://github.com/juce-framework/JUCE/blob/8.0.6/LICENSE.md)
+
+### Downloadable builds with Apple notarization
+
+GitHub Actions builds and tests the app for Apple Silicon on macOS 13 or later. The regular **Soundstage-macOS-arm64** artifact uses an ad hoc signature. For a download that Gatekeeper can verify, set up the **macos-signing** GitHub environment once. This requires Apple Developer Program membership. [GitHub environment settings](https://github.com/tristandl/soundstage/settings/environments)
+
+1. Obtain a **Developer ID Application** certificate for your team. In Keychain Access on your Mac, export the identity and its private key together as a password-protected `.p12`. [Apple’s Developer ID guide](https://developer.apple.com/developer-id/)
+2. In the **macos-signing** environment, select **main** as the allowed deployment branch and enter the following environment secrets. For unattended builds, leave required reviewers off.
+
+   | Environment secret | Value |
+   | --- | --- |
+   | `DEVELOPER_ID_P12_BASE64` | The exported identity, base64 encoded. On the Mac, `base64 -i /path/to/signing.p12 \| pbcopy` copies it for pasting into the secret field. |
+   | `DEVELOPER_ID_P12_PASSWORD` | The password used during export. |
+   | `APPLE_ID` | Apple Account email with notarization access for the team. |
+   | `APPLE_TEAM_ID` | The ten-character Team ID from your developer account. |
+   | `APPLE_APP_SPECIFIC_PASSWORD` | An app-specific password generated for notarization in the Apple Account’s **Sign-In and Security** settings. |
+
+3. Open **Actions → Apple Silicon standalone → Run workflow**, select **main** and check **Create an Apple-notarized download from main**. For automatic signing of every push to **main**, set the **repository variable** `NOTARIZE_MAIN_BUILDS` to `true` under **Settings → Secrets and variables → Actions → Variables**. [Workflow](https://github.com/tristandl/soundstage/actions/workflows/macos.yml)
+4. Download **Soundstage-macOS-arm64-notarized** from the successful run. Unzip the artifact and its inner archive, then open **Soundstage.app**. The signing job waits for Apple’s acceptance, staples the ticket to the app and checks it with Gatekeeper before uploading.
 
 ## Listen and experiment
 

@@ -1,0 +1,50 @@
+#!/bin/bash
+# Used on the ephemeral macOS signing runner after the build and tests pass.
+set -euo pipefail
+: "${DEVELOPER_ID_P12_BASE64:?Missing Developer ID Application certificate and private key}"
+: "${DEVELOPER_ID_P12_PASSWORD:?Missing certificate export password}"
+: "${APPLE_ID:?Missing Apple ID for notarization}"
+: "${APPLE_TEAM_ID:?Missing Apple Developer Team ID}"
+: "${APPLE_APP_SPECIFIC_PASSWORD:?Missing app-specific password}"
+
+umask 077
+temp=$(mktemp -d "${RUNNER_TEMP:?}/soundstage-sign.XXXXXX")
+keychain="$temp/signing.keychain-db"
+cleanup() {
+    security delete-keychain "$keychain" >/dev/null 2>&1 || true
+    rm -rf "$temp"
+}
+trap cleanup EXIT
+
+password=$(openssl rand -hex 32)
+security create-keychain -p "$password" "$keychain"
+security set-keychain-settings -lut 3600 "$keychain"
+security unlock-keychain -p "$password" "$keychain"
+printf '%s' "$DEVELOPER_ID_P12_BASE64" | base64 -D > "$temp/developer.p12"
+security import "$temp/developer.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+identity=$(security find-identity -v -p codesigning "$keychain" |
+    awk -v team="($APPLE_TEAM_ID)" '/"Developer ID Application: / && index($0, team) { print $2 }')
+if [[ ! "$identity" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+    echo "The signing keychain must contain one valid Developer ID Application identity for APPLE_TEAM_ID." >&2
+    exit 1
+fi
+
+ditto -x -k Soundstage-arm64.zip "$temp"
+app="$temp/Soundstage.app"
+codesign --force --options runtime --timestamp --sign "$identity" --keychain "$keychain" "$app"
+codesign --verify --deep --strict "$app"
+
+ditto -c -k --keepParent "$app" "$temp/submission.zip"
+xcrun notarytool submit "$temp/submission.zip" \
+    --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+    --wait --output-format json > "$temp/submission.json"
+if [[ $(plutil -extract status raw -o - "$temp/submission.json") != Accepted ]]; then
+    cat "$temp/submission.json" >&2
+    exit 1
+fi
+
+xcrun stapler staple "$app"
+xcrun stapler validate "$app"
+spctl --assess --type execute --verbose "$app"
+ditto -c -k --keepParent "$app" Soundstage-arm64-notarized.zip

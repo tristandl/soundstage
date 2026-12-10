@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+if [[ $(uname -s) != Darwin ]]; then
+    echo "Run this launcher on your Apple Silicon Mac." >&2
+    exit 1
+fi
+
+if [[ ! -f build/CMakeCache.txt ]]; then
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
+fi
+cmake --build build --config Release --target Soundstage --parallel 3
+exec build/Soundstage_artefacts/Release/Soundstage.app/Contents/MacOS/Soundstage "$@"
