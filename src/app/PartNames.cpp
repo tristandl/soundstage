@@ -8,6 +8,25 @@ using namespace juce;
 PartNames::PartNames() {
     for (const auto* name:stage::instrumentNames) parts.push_back({name,familyFor(name)});
 }
+void PartNames::useSong(std::shared_ptr<const stage::SongIndex> song) {
+    index=std::move(song); resolve();
+}
+void PartNames::resolve() {
+    suggestions={};
+    if (!index) return;
+    std::vector<SongSuggestions::Prompt> prompts;
+    for (const auto& p:parts) {
+        SongSuggestions::Prompt prompt{p.name,{},0};
+        if (p.example) {prompt.example=p.example->shape; prompt.examplePan=p.example->pan;}
+        prompts.push_back(std::move(prompt));
+    }
+    suggestions.resolve(*index,prompts);
+}
+const stage::SongRegion* PartNames::passage(int part) const {
+    if (!index || part<0 || part>=int(findings().size())) return nullptr;
+    const int j=findings()[size_t(part)].region;
+    return j<0 ? nullptr : &index->regions[size_t(j)];
+}
 int PartNames::familyFor(const String& name) {
     for (size_t i=0;i<stage::instrumentNames.size();++i)
         if (name.equalsIgnoreCase(stage::instrumentNames[i])) return int(i);
@@ -32,7 +51,7 @@ void PartNames::edit(const String& text) {
         if (found==parts.end()) edited.push_back({name,familyFor(name)});
         else { edited.push_back(*found); edited.back().name=name; }
     }
-    parts=std::move(edited);
+    parts=std::move(edited); resolve();
 }
 std::optional<PartNames::Example> PartNames::exampleFor(const stage::Object& o) {
     const float total=std::accumulate(o.spectrum.begin(),o.spectrum.end(),0.f);
@@ -57,7 +76,7 @@ void PartNames::assign(String name,const stage::Object& o,bool bindTrack) {
     if (index<0) { index=size(); parts.push_back({name,familyFor(name)}); }
     auto& entry=parts[size_t(index)];
     if (auto sample=exampleFor(o)) entry.example=sample;
-    entry.track=bindTrack ? o.id : 0;
+    entry.track=bindTrack ? o.id : 0; resolve();
 }
 String PartNames::assignedName(int track) const {
     for (const auto& p:parts) if (track>0 && p.track==track) return p.name;
@@ -66,7 +85,7 @@ String PartNames::assignedName(int track) const {
 void PartNames::clearTrackIds() {
     for (auto& entry:parts) entry.track=0;
 }
-PartNames::Match PartNames::match(const stage::Object& o) const {
+PartNames::Match PartNames::match(const stage::Object& o,std::int64_t when) const {
     std::array<int,stage::instrumentNames.size()> familyIndex;
     familyIndex.fill(-1);
     std::optional<Example> sample;
@@ -92,6 +111,10 @@ PartNames::Match PartNames::match(const stage::Object& o) const {
         else second=std::max(second,score);
     }
     if (learned.score>=.86f) return learned.score-second>=.045f ? learned : Match{};
+    if (index) {
+        const auto found=suggestions.match(o,*index,when);
+        return {found.index,found.score,false};
+    }
     int mask=0;
     for (size_t i=0;i<familyIndex.size();++i) if (familyIndex[i]>=0) mask|=1<<i;
     const int family=stage::suggestedInstrument(o.instrumentScores,mask,o.previousInstrument);
@@ -145,6 +168,6 @@ bool PartNames::restore(const var& list,const var& legacyMask) {
         for (size_t i=0;i<stage::instrumentNames.size();++i)
             if (int(legacyMask)&(1<<i)) loaded.push_back({stage::instrumentNames[i],int(i)});
     } else return false;
-    parts=std::move(loaded);
+    parts=std::move(loaded); resolve();
     return true;
 }

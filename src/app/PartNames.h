@@ -1,5 +1,5 @@
 #pragma once
-#include "../core/Analysis.h"
+#include "SongSuggestions.h"
 #include <juce_core/juce_core.h>
 
 class PartNames {
@@ -10,6 +10,10 @@ public:
         bool confirmed{};
     };
     PartNames();
+    void useSong(std::shared_ptr<const stage::SongIndex>);
+    const auto& song() const { return index; }
+    const auto& findings() const { return suggestions.findings(); }
+    const stage::SongRegion* passage(int part) const;
     juce::StringArray names() const;
     int size() const { return int(parts.size()); }
     const juce::String& name(int i) const { return parts.at(size_t(i)).name; }
@@ -17,7 +21,7 @@ public:
     void assign(juce::String name, const stage::Object&, bool bindTrack);
     void clearTrackIds();
     juce::String assignedName(int track) const;
-    Match match(const stage::Object&) const;
+    Match match(const stage::Object&,std::int64_t sample=-1) const;
     juce::var save() const;
     bool restore(const juce::var& list, const juce::var& legacyMask);
 private:
@@ -34,4 +38,7 @@ private:
     static std::optional<Example> exampleFor(const stage::Object&);
     static int familyFor(const juce::String&);
     std::vector<Entry> parts;
+    std::shared_ptr<const stage::SongIndex> index;
+    SongSuggestions suggestions;
+    void resolve();
 };

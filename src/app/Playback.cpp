@@ -14,7 +14,7 @@ Playback::~Playback() {
     if (attached) devices.removeAudioCallback(this);
     stopWorkers();
 }
-void Playback::stopWorkers() { audioWorker.stop(); analysisWorker.stop(); }
+void Playback::stopWorkers() { audioWorker.stop(); analysisWorker.stop(); scanWorker.stop(); }
 
 juce::String Playback::open(const juce::File& f) {
     return load([this,f]{ return Reader(formats.createReaderFor(f)); }, f.getFileName(), false);
@@ -39,6 +39,7 @@ juce::String Playback::load(Factory factory, juce::String title, bool isDemo) {
     createReader = std::move(factory); fileRate = reader->sampleRate;
     fileLength = reader->lengthInSamples; name = std::move(title); demo = isDemo;
     seek(isDemo ? std::min(1.8,duration()) : 0.0);
+    scanSong();
     return {};
 }
 void Playback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
@@ -196,8 +197,42 @@ void Playback::audioDeviceIOCallbackWithContext(const float* const*,int,float* c
 bool Playback::configure(stage::Config c) {
     if (config==c) return false;
     config = c;
-    if (createReader) startAnalysis(audiblePosition());
+    if (createReader) { startAnalysis(audiblePosition()); scanSong(); }
     return true;
+}
+std::shared_ptr<const stage::SongIndex> Playback::songIndex() const {
+    std::lock_guard lock(scanMutex); return scanResult;
+}
+void Playback::scanSong() {
+    scanWorker.stop();
+    { std::lock_guard lock(scanMutex); scanResult.reset(); }
+    scanPercent=0;
+    auto reader=createReader ? createReader() : Reader{};
+    if (!reader) { scanPercent=-1; return; }
+    scanWorker.start([this,reader=std::move(reader),cfg=config](const std::atomic<bool>& cancelled) {
+        try {
+            const double rate=reader->sampleRate;
+            const auto length=reader->lengthInSamples;
+            stage::Analyser analyser(rate,cfg);
+            const int hop=analyser.hop();
+            stage::SongSurvey survey(hop/rate);
+            juce::AudioBuffer<float> buf(2,hop);
+            const auto end=length+cfg.fftSize+std::llround(rate*cfg.lookaheadMs*.001)+hop;
+            for (juce::int64 pos=0;pos<end;pos+=hop) {
+                if (cancelled.load()) return;
+                buf.clear();
+                const int count=int(std::clamp<juce::int64>(length-pos,0,hop));
+                if (count && !reader->read(&buf,0,count,pos,true,true)) { scanPercent=-1; return; }
+                auto f=analyser.push(buf.getReadPointer(0),buf.getReadPointer(1));
+                if (f && f->energySample>=0 && f->energySample<length) survey.observe(*f);
+                scanPercent=std::min(99,int(100.*pos/length));
+            }
+            auto result=std::make_shared<stage::SongIndex>(survey.finish());
+            if (cancelled.load()) return;
+            { std::lock_guard lock(scanMutex); scanResult=std::move(result); }
+            scanPercent=100;
+        } catch (const std::exception&) { scanPercent=-1; }
+    });
 }
 void Playback::startAnalysis(double seconds) {
     analysisWorker.stop();
@@ -297,6 +332,12 @@ stage::Frame Playback::scene(const stage::SceneSettings& settings,double trimMs)
     const auto& result=*std::prev(next);
     sceneAge=1000.0*(target-result.sample)/fileRate;
     return result;
+}
+
+const stage::Frame* Playback::measuredFrame(std::int64_t sample) const {
+    auto it=std::lower_bound(recent.begin(),recent.end(),sample,
+        [](const auto& frame,auto t){return frame.sample<t;});
+    return it!=recent.end() && it->sample==sample ? &*it : nullptr;
 }
 
 void Playback::percussionHistory(std::vector<stage::PercussionPoint>& history,std::int64_t pictureSample) const {

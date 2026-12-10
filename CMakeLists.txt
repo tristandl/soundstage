@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Soundstage VERSION 0.6.0 LANGUAGES C CXX)
+project(Soundstage VERSION 0.7.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -16,7 +16,7 @@ FetchContent_Declare(JUCE
     URL_HASH SHA256=95752f8e8b37d802b4c10182bc757de7d88f0c8899e879afa8798589be306a11)
 FetchContent_MakeAvailable(JUCE)
 
-add_library(soundstage_core STATIC src/core/Analysis.cpp src/core/DisplayScene.cpp)
+add_library(soundstage_core STATIC src/core/SongIndex.cpp src/core/Analysis.cpp src/core/DisplayScene.cpp)
 target_include_directories(soundstage_core PUBLIC src/core)
 target_compile_definitions(soundstage_core PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1)
 target_link_libraries(soundstage_core PRIVATE juce::juce_dsp)
@@ -25,7 +25,7 @@ juce_add_gui_app(Soundstage PRODUCT_NAME "Soundstage"
     BUNDLE_ID "audio.soundstage.analyser" COMPANY_NAME "Soundstage"
     NEEDS_CURL FALSE NEEDS_WEB_BROWSER FALSE)
 target_compile_definitions(Soundstage PRIVATE SOUNDSTAGE_VERSION="${PROJECT_VERSION}")
-target_sources(Soundstage PRIVATE src/app/PartNames.cpp src/app/Main.cpp src/app/PercussionView.cpp src/app/Playback.cpp src/app/Stage.cpp)
+target_sources(Soundstage PRIVATE src/app/SongSuggestions.cpp src/app/PartNames.cpp src/app/Main.cpp src/app/PercussionView.cpp src/app/Playback.cpp src/app/Stage.cpp)
 target_link_libraries(Soundstage PRIVATE soundstage_core juce::juce_gui_basics
     juce::juce_audio_devices juce::juce_audio_formats)
 juce_add_binary_data(reference_audio SOURCES assets/reference.wav)
@@ -39,7 +39,7 @@ if(BUILD_TESTING)
     add_executable(display_scene_tests tests/DisplaySceneTests.cpp)
     target_link_libraries(display_scene_tests PRIVATE soundstage_core)
     add_test(NAME display_scene COMMAND display_scene_tests)
-    add_executable(part_names_tests tests/PartNamesTests.cpp src/app/PartNames.cpp)
+    add_executable(part_names_tests tests/PartNamesTests.cpp src/app/SongSuggestions.cpp src/app/PartNames.cpp)
     target_link_libraries(part_names_tests PRIVATE soundstage_core juce::juce_core)
     add_test(NAME part_names COMMAND part_names_tests)
 endif()

@@ -269,7 +269,7 @@ void Stage::paint(juce::Graphics& g) {
                 if (stage::bandVisible(o.spectrum[i],peak)) ++overlap[i];
         }
         glyphs.push_back({obj,bar,project(0,20,depth).withX(atDepth(bar.getCentre(),z,depth).x),depth,z,
-                          stage::opacity(o,mapping.opacityFloor,mapping.dynamicRange,mapping.opacityCurve,reference),pt,left.x,right.x,parts.match(o)});
+                          stage::opacity(o,mapping.opacityFloor,mapping.dynamicRange,mapping.opacityCurve,reference),pt,left.x,right.x,parts.match(o,frame.sample)});
     }
     if (perspective && mapping.shadowStrength>0) {
         juce::Graphics::ScopedSaveState save(g);
@@ -422,9 +422,10 @@ void Stage::paint(juce::Graphics& g) {
         const bool missing=std::none_of(order.begin(),order.end(),[&](auto* o){return o->id==pinned->id;});
         const bool held=missing || pinned->releasing;
         juce::String label="Part "+juce::String(pinned->id);
-        const auto match=parts.match(*pinned);
+        const auto match=parts.match(*pinned,frame.sample);
         if (mapping.labelMode==1 && match.index>=0)
             label=parts.name(match.index)+(match.confirmed ? "  " : "?  ")+label;
+        if (following.isNotEmpty()) label=following+"?";
         if (held) label+=missing ? "  last seen" : "  held";
         const float tagWidth=std::min(w,16+label.length()*7.f);
         auto tag=juce::Rectangle<float>(std::clamp(anchor.x+12,x0,x1-tagWidth),

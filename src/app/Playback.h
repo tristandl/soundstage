@@ -1,5 +1,6 @@
 #pragma once
 #include "../core/DisplayScene.h"
+#include "../core/SongIndex.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <atomic>
@@ -18,6 +19,10 @@ public:
     void toggle();
     void seek(double seconds);
     bool configure(stage::Config);
+    std::shared_ptr<const stage::SongIndex> songIndex() const;
+    int scanProgress() const { return scanPercent.load(); }
+    void scanSong();
+    const stage::Frame* measuredFrame(std::int64_t pictureSample) const;
     void pollDevice();
     double position() const;
     double audiblePosition() const;
@@ -103,5 +108,8 @@ private:
         std::atomic<bool> cancelled{};
         std::thread thread;
     };
-    Worker audioWorker, analysisWorker;
+    mutable std::mutex scanMutex;
+    std::shared_ptr<const stage::SongIndex> scanResult;
+    std::atomic<int> scanPercent{-1};
+    Worker audioWorker, analysisWorker,scanWorker;
 };

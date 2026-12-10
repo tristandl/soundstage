@@ -1,10 +1,56 @@
 #include "../src/app/PartNames.h"
 #include <iostream>
+#include <numbers>
+#include <cmath>
 #include <stdexcept>
 
 namespace {
 void check(bool ok,const char* message) { if (!ok) throw std::runtime_error(message); }
 
+void wholeSongSearch(bool mirror) {
+    // Start with a louder centred bass and a constant tone on the opposite
+    // side. The repeating high texture enters only in the second half.
+    constexpr double rate=48000;
+    stage::Analyser analyser(rate,{});
+    const int hop=analyser.hop();
+    stage::SongSurvey scan(hop/rate);
+    std::vector<float> left(hop),right(hop);
+    for (int start=0;start<int(8*rate);start+=hop) {
+        for (int j=0;j<hop;++j) {
+            const int n=start+j;
+            const double phase=2*std::numbers::pi*n/rate;
+            float shaker=0;
+            if (n>=4*rate) {
+                for(int k=0;k<24;++k)
+                    shaker+=.001f*std::sin(phase*(5200+153*k)+.53*k*k);
+                shaker*=.12f+.88f*std::exp(-float(n%6000)/1392.f);
+            }
+            const float bass=.20f*std::sin(phase*93.75);
+            const float steady=.03f*std::sin(phase*11250);
+            left[j]=bass+shaker+.1f*steady; right[j]=bass+.22f*shaker+steady;
+            if (mirror) std::swap(left[j],right[j]);
+        }
+        if (auto frame=analyser.push(left.data(),right.data());frame && frame->energySample>=0) scan.observe(*frame);
+    }
+    auto index=std::make_shared<stage::SongIndex>(scan.finish());
+    PartNames p;
+    p.edit("Bass guitar, Maracas, Low sabar, Track Z");
+    p.useSong(index);
+    const auto* shaker=p.passage(1);
+    check(shaker && shaker->sample>=4*rate && shaker->hz>3500 && shaker->pan*(mirror?1.f:-1.f)>.25f,
+          "Untaught shaker should point to the later passage in the correct ear");
+    auto recurrence=shaker->passage; recurrence.id=6789;
+    check(p.match(recurrence,shaker->sample).index==1 && !p.match(recurrence,shaker->sample).confirmed,
+          "The passage must map back to a box across a fresh tracking pass");
+    check(p.passage(0) && !p.passage(3),"The scan should recognise bass and leave an arbitrary name open");
+    p.edit("Shaker, Cabasa");
+    check(!p.passage(0) && !p.passage(1),"Acoustically identical names must stay ambiguous");
+    p.edit("Cabasa");
+    check(p.passage(0) && p.song()==index,"Editing the list should reuse the scan and resolve new names");
+    p.useSong({}); check(!p.passage(0),"Switching files left a stale result");
+    p.useSong(std::make_shared<stage::SongIndex>());
+    check(!p.passage(0),"Silence should have no passage");
+}
 void namesAndExamples() {
     PartNames parts;
     check(parts.size()==6,"Built-in defaults changed");
@@ -45,7 +91,7 @@ void namesAndExamples() {
 }
 }
 int main() {
-    try { namesAndExamples(); }
+    try { namesAndExamples(); wholeSongSearch(false); wholeSongSearch(true); }
     catch (const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }
     return 0;
 }

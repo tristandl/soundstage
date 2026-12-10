@@ -36,13 +36,13 @@ private:
             };
             addAndMakeVisible(choose);
         } else {
-            hint.setText("Type or paste one part per line, or separate names with commas.",juce::dontSendNotification);
+            hint.setText("Type names on separate lines or use commas. Find a part shows likely passages.",juce::dontSendNotification);
             input.setName("Parts in this mix"); input.setMultiLine(true); input.setReturnKeyStartsNewLine(true);
             input.setText(names.joinIntoString("\n"),false); input.setSelectAllWhenFocused(false);
             input.setCaretPosition(input.getTotalNumChars());
             input.setTextToShowWhenEmpty("Kick\nLow sabar\nHigh sabar\nLead vocal",ink::muted);
         }
-        apply.setButtonText(single ? "Assign name" : "Apply list"); cancel.setButtonText("Cancel");
+        apply.setButtonText(single ? "Assign name" : "Find these parts"); cancel.setButtonText("Cancel");
         apply.onClick=[this]{save();}; cancel.onClick=[this]{close();};
         setSize(450,single?145:330);
     }
@@ -57,7 +57,7 @@ private:
         auto area=getLocalBounds().reduced(14);
         hint.setBounds(area.removeFromTop(34)); area.removeFromTop(4);
         auto buttons=area.removeFromBottom(30);
-        apply.setBounds(buttons.removeFromRight(105)); buttons.removeFromRight(8);
+        apply.setBounds(buttons.removeFromRight(125)); buttons.removeFromRight(8);
         cancel.setBounds(buttons.removeFromRight(80)); area.removeFromBottom(12);
         if (single) {
             area=area.removeFromTop(29);

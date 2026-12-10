@@ -37,6 +37,7 @@ public:
     stage::Frame frame;
     float coverage=.80f, sensitivity=50;
     int selection = 0;
+    juce::String following;
     std::optional<stage::Object> pinned;
     std::function<void(int)> onSelect;
     void paint(juce::Graphics&) override;
