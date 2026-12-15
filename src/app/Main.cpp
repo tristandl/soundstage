@@ -250,6 +250,11 @@ public:
         setLookAndFeel(&theme); setWantsKeyboardFocus(true);
         for (auto* b : std::array<TextButton*,8>{&open,&play,&restart,&tab,&save,&recall,&reset,&reference})
             addAndMakeVisible(*b);
+        addAndMakeVisible(solo);
+        solo.setTooltip("Click a stable box to solo its spectrum. Click again for the full mix.");
+        solo.setColour(TextButton::buttonOnColourId,Colour(0xffedbd79));
+        solo.setColour(TextButton::textColourOnId,ink::background);
+        solo.onClick=[this]{toggleSolo(currentId);};
         addAndMakeVisible(editParts); addAndMakeVisible(namePart); addAndMakeVisible(findPart);
         findPart.onClick=[this]{showSongParts();};
         findPart.setTooltip("Jump to a likely occurrence and follow its box");
@@ -288,7 +293,11 @@ public:
             else if (id>0 && id!=surveyBox) { clearSelection(); currentId=id; manualSelection=true; }
         };
         selector.setName("Inspect object");
-        stage.onSelect=[this](int id){if (id!=surveyBox) {clearSelection(); currentId=id; manualSelection=true; repaint();}};
+        stage.onSelect=[this](int id){
+            if (id==surveyBox) return;
+            if (stage.mapping.stableParts) toggleSolo(id);
+            else { clearSelection(); currentId=id; manualSelection=true; repaint(); }
+        };
         timeline.setScrollWheelEnabled(false);
         timeline.setSliderStyle(Slider::LinearHorizontal); timeline.setTextBoxStyle(Slider::NoTextBox,false,0,0);
         timeline.setName("Playback position"); timeline.setRange(0,1,0);
@@ -359,6 +368,10 @@ public:
         viewport.setBounds(full.withTrimmedBottom(5)); controls.setSize(full.getWidth()-8,controls.getHeight());
         auto bar=transport.reduced(14,0); bar.removeFromTop(33); bar.removeFromBottom(10);
         play.setBounds(bar.removeFromLeft(64)); bar.removeFromLeft(6); restart.setBounds(bar.removeFromLeft(69));
+        if (solo.isVisible()) {
+            bar.removeFromLeft(6);
+            solo.setBounds(bar.removeFromLeft(88));
+        }
         bar.removeFromLeft(10); bar.removeFromRight(122); timeline.setBounds(bar);
     }
     void paint(Graphics& g) override {
@@ -381,10 +394,14 @@ public:
         ink::text(g,settings?"Controls":"Inspector",inside.removeFromTop(29),17,ink::paper,Justification::centredLeft,true);
         if (!settings) drawInspector(g,inside.withTrimmedTop(54));
         auto top=transport.toFloat().reduced(15,0).removeFromTop(35);
-        ink::text(g,player.title().isEmpty()?"Open a stereo file":player.title(),top.withTrimmedRight(140),16,ink::paper,
+        auto monitor=top.removeFromRight(player.soloing() ? 240.f : 140.f);
+        ink::text(g,player.title().isEmpty()?"Open a stereo file":player.title(),top,16,ink::paper,
                   Justification::centredLeft,true);
-        ink::text(g,player.isReference()?"Synthetic stereo fixture":String(player.sampleRate()/1000,1)+" kHz stereo",
-                  top,12,ink::muted,Justification::centredRight);
+        if (player.soloing())
+            ink::text(g,"SOLO   "+soloName,monitor,14,Colour(0xffedbd79),Justification::centredRight,true);
+        else
+            ink::text(g,player.isReference()?"Synthetic stereo fixture":String(player.sampleRate()/1000,1)+" kHz stereo",
+                      monitor,12,ink::muted,Justification::centredRight);
         ink::text(g,timecode(dragging ? timeline.getValue()*player.duration() : player.position())+"  /  "+timecode(player.duration()),
                   transport.toFloat().reduced(14,0).withTrimmedTop(27),13,ink::paper,Justification::centredRight);
         auto diagnostics=r.reduced(22,0).removeFromBottom(36);
@@ -593,6 +610,15 @@ private:
         stage.coverage=config.coverage;
         positionMenu.setSelectedId(stage.mapping.stableParts?1:2,dontSendNotification);
         viewMenu.setSelectedId(int(stage.mapping.view),dontSendNotification);
+        const bool canSolo=stage.mapping.stableParts && !energyOnly();
+        if (!canSolo && player.soloing()) percussion.fullMix();
+        if (solo.isVisible()!=canSolo) { solo.setVisible(canSolo); resized(); }
+        if (solo.getToggleState()!=player.soloing()) {
+            solo.setToggleState(player.soloing(),dontSendNotification);
+            solo.setButtonText(player.soloing() ? "Full mix" : "Solo part");
+            repaint();
+        }
+        solo.setEnabled(player.soloing() || (canSolo && stage.parts.passage(currentId-1)));
         play.setButtonText(player.playing()?"Pause":"Play");
         play.setEnabled(player.duration()>0 && player.deviceError().isEmpty());
         if (!dragging && player.duration()>0) timeline.setValue(player.position()/player.duration(),dontSendNotification);
@@ -648,7 +674,27 @@ private:
         if (!stage.mapping.stableParts) clearSelection();
         player.seek(seconds);
     }
-    void clearSelection() { focusPart=-1; stage.following.clear(); stage.pinned.reset(); currentId=0; manualSelection=false; listed.clear(); }
+    void toggleSolo(int id) {
+        if (player.soloing() && currentId==id) {
+            percussion.fullMix();
+        } else if (const auto* region=stage.parts.passage(id-1)) {
+            if (!player.soloing()) percussion.fullMix();
+            focusPart=-1;
+            stage.following.clear();
+            stage.pinned.reset();
+            currentId=id;
+            manualSelection=true;
+            soloName=stage.parts.name(id-1);
+            const stage::SpectralSolo::Target target(*region);
+            if (target.gainDb) soloName+="  +"+String(target.gainDb)+" dB";
+            player.listenToPart(target);
+        }
+        repaint();
+    }
+    void clearSelection() {
+        if (player.soloing()) percussion.fullMix();
+        focusPart=-1; stage.following.clear(); stage.pinned.reset(); currentId=0; manualSelection=false; listed.clear();
+    }
     void loadAudio(const File& file) {
         auto error=player.open(file);
         if (error.isNotEmpty()) showError(error); else { showFindings=false; percussion.fullMix(); clearSelection(); }
@@ -674,6 +720,8 @@ private:
     PercussionView percussion{player};
     TextButton findPart{"Scanning..."},editParts{"Edit parts..."},namePart{"Name..."};
     TextButton percussionButton{"Find percussion"};
+    TextButton solo{"Solo part"};
+    String soloName;
     stage::Config config;
     stage::SceneSettings sceneSettings, lastSceneSettings;
     Slider sensitivity;

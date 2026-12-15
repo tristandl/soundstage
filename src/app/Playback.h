@@ -1,6 +1,6 @@
 #pragma once
 #include "../core/DisplayScene.h"
-#include "../core/SongIndex.h"
+#include "../core/SpectralSolo.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <atomic>
@@ -38,6 +38,8 @@ public:
     bool hasDeviceTimestamp() const { return timestamped.load(); }
     double frameAgeMs() const { return sceneAge; }
     void listenToBand(int band,int channel);
+    void listenToPart(const stage::SpectralSolo::Target&);
+    bool soloing() const { return requestedMonitor.load()>=firstSolo; }
     double monitorRate() const { return std::min(fileRate,streamRate); }
     void percussionHistory(std::vector<stage::PercussionPoint>&,std::int64_t pictureSample) const;
     double analysisMs() const { return costMs.load(); }
@@ -68,10 +70,18 @@ private:
     static constexpr int capacity = 16385;
     static constexpr int wetChannels=2*int(stage::percussionBands.size());
     juce::AudioBuffer<float> ring{2+wetChannels, capacity};
-    // Zero is the original stereo mix. The other indices select one band and ear.
+    // Zero is the original stereo mix, then the band/ear combinations.
+    // Two alternating solo buffers let the previous mask fade into the next.
+    static constexpr int firstSolo=1+3*int(stage::percussionBands.size());
+    struct SoloBuffer;
+    std::array<std::shared_ptr<SoloBuffer>,2> solos;
+    std::mutex soloMutex;
+    int nextSolo{};
+    void prepareSolo(juce::int64 produced);
+    void switchMonitor(int mode);
     std::atomic<int> requestedMonitor{};
     int activeMonitor{},rampLeft{};
-    static constexpr int monitorModes=1+3*int(stage::percussionBands.size());
+    static constexpr int monitorModes=firstSolo+2;
     std::array<float,monitorModes> monitorGains{1.f};
     void renderOutput(float* const*,int outputs,int offset,int first,int count);
     juce::AbstractFifo fifo{capacity};

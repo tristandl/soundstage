@@ -6,6 +6,46 @@
 #include <utility>
 
 using namespace std::chrono_literals;
+// A separate output ring is written by the same worker as the dry FIFO.
+// Both are indexed from the first *resampled* sample after the latest seek.
+// This permits rendering a new mask against already buffered dry audio while
+// paused, without waiting for the FIFO to drain or restarting the transport.
+struct Playback::SoloBuffer {
+    using Filter=stage::SpectralSolo;
+    const Filter::Target target;
+    Filter filter;
+    juce::AudioBuffer<float> audio{2,capacity};
+    juce::int64 input{};
+    std::atomic<juce::int64> ready{};
+    SoloBuffer(double rate,const Filter::Target& t):target(t),filter(rate,target) {
+        audio.clear();
+    }
+    void render(const juce::AudioBuffer<float>& dry,juce::int64 produced,juce::int64 length) {
+        constexpr int hop=Filter::hop;
+        std::array<float,hop> left{},right{},outL{},outR{};
+        // Use the dry FIFO's read-ahead to absorb synthesis latency. The last
+        // partial block and the overlap tail are padded with digital silence.
+        while (input-Filter::latency<length && (input+hop<=produced || produced==length)) {
+            for (int i=0;i<hop;++i) {
+                const int index=int((input+i)%capacity);
+                left[i]=input+i<length ? dry.getSample(0,index) : 0.f;
+                right[i]=input+i<length ? dry.getSample(1,index) : 0.f;
+            }
+            filter.process(left.data(),right.data(),outL.data(),outR.data());
+            const auto start=input-Filter::latency;
+            input+=hop;
+            if (start<ready.load()) continue;
+            const auto end=std::min(length,start+hop);
+            for (int i=0;i<end-start;++i) {
+                const int index=int((start+i)%capacity);
+                audio.setSample(0,index,outL[i]);
+                audio.setSample(1,index,outR[i]);
+            }
+            ready=end;
+        }
+    }
+};
+
 Playback::Playback() {
     formats.registerBasicFormats();
     deviceMessage = devices.initialiseWithDefaultDevices(0,2);
@@ -92,6 +132,13 @@ void Playback::startAudio(double seconds, bool resume) {
     outputEpoch = std::numeric_limits<double>::quiet_NaN();
     timestamped = false; resumeSample = 0;
     activeMonitor=requestedMonitor.load(); rampLeft=0;
+    // The previous worker and callback have both stopped. A seek starts a
+    // fresh overlap history, keeping only the chosen spectral profile.
+    for (int i=0;i<2;++i) {
+        if (activeMonitor==firstSolo+i)
+            solos[i]=std::make_shared<SoloBuffer>(streamRate,solos[i]->target);
+        else solos[i].reset();
+    }
     monitorGains.fill(0); monitorGains[activeMonitor]=1;
     fifo.reset(); consumed = 0; primed = false; shortReads = 0;
     auto reader = createReader();
@@ -108,9 +155,13 @@ void Playback::startAudio(double seconds, bool resume) {
         source.setNextReadPosition(first);
         juce::int64 produced = 0;
         juce::AudioBuffer<float> buffer(2,512),filtered(wetChannels,512);
-        while (!cancelled.load() && produced < streamLength) {
+        while (!cancelled.load()) {
+            const bool solo=soloing();
+            if (solo) prepareSolo(produced);
+            const auto lead=2048+(solo ? stage::SpectralSolo::latency : 0);
+            if (!primed && produced>=std::min<juce::int64>(lead,streamLength)) primed=true;
             int count = int(std::min<juce::int64>(512,streamLength-produced));
-            if (fifo.getFreeSpace() < count) { std::this_thread::sleep_for(2ms); continue; }
+            if (!count || fifo.getFreeSpace() < count) { std::this_thread::sleep_for(2ms); continue; }
             output->getNextAudioBlock({&buffer,0,count});
             for (int i=0;i<count;++i) {
                 const auto wet=bandpass.sample(buffer.getSample(0,i),buffer.getSample(1,i));
@@ -129,7 +180,6 @@ void Playback::startAudio(double seconds, bool resume) {
             }
             fifo.finishedWrite(n+m);
             produced += n+m;
-            if (produced >= std::min<juce::int64>(2048,streamLength)) primed = true;
         }
         output->releaseResources();
     });
@@ -137,9 +187,42 @@ void Playback::startAudio(double seconds, bool resume) {
     if (!outputAvailable && deviceMessage.isEmpty()) deviceMessage = "Stereo output unavailable";
     running = resume && outputAvailable;
 }
+void Playback::prepareSolo(juce::int64 produced) {
+    std::shared_ptr<SoloBuffer> buffer;
+    {
+        std::lock_guard lock(soloMutex);
+        const auto mode=requestedMonitor.load();
+        if (mode<firstSolo) return;
+        buffer=solos[mode-firstSolo];
+    }
+    buffer->render(ring,produced,streamLength);
+}
+
+void Playback::switchMonitor(int mode) {
+    requestedMonitor=mode;
+    if (!playing()) {
+        activeMonitor=mode;
+        monitorGains.fill(0);
+        monitorGains[mode]=1;
+        rampLeft=0;
+    }
+}
+void Playback::listenToPart(const stage::SpectralSolo::Target& target) {
+    auto buffer=std::make_shared<SoloBuffer>(streamRate,target);
+    // Only the GUI thread replaces a slot. The reader holds a shared pointer
+    // during rendering and the audio callback reads the slot directly.
+    const juce::ScopedLock callback(devices.getAudioCallbackLock());
+    std::lock_guard lock(soloMutex);
+    buffer->input=consumed.load();
+    buffer->ready=buffer->input;
+    solos[nextSolo]=std::move(buffer);
+    switchMonitor(firstSolo+nextSolo);
+    nextSolo=1-nextSolo;
+}
 void Playback::listenToBand(int band,int channel) {
-    requestedMonitor=channel>=0 && channel<3 && band>=0 && band<int(stage::percussionBands.size())
-        ? 1+3*band+channel : 0;
+    const juce::ScopedLock callback(devices.getAudioCallbackLock());
+    switchMonitor(channel>=0 && channel<3 && band>=0 && band<int(stage::percussionBands.size())
+        ? 1+3*band+channel : 0);
 }
 void Playback::renderOutput(float* const* out,int outputs,int offset,int first,int count) {
     const int channels=std::min(2,outputs);
@@ -156,6 +239,11 @@ void Playback::renderOutput(float* const* out,int outputs,int offset,int first,i
                 value+=monitorGains[1+3*band+ch]*ring.getSample(k+ch,first+i);
                 value+=monitorGains[3+3*band]*.5f*(ring.getSample(k,first+i)-ring.getSample(k+1,first+i));
             }
+            for (int slot=0;slot<2;++slot) {
+                const float gain=monitorGains[firstSolo+slot];
+                if (gain>0 && solos[slot] && consumed.load()+offset+i<solos[slot]->ready.load())
+                    value+=gain*solos[slot]->audio.getSample(ch,first+i);
+            }
             out[ch][offset+i]=value;
         }
     }
@@ -163,7 +251,10 @@ void Playback::renderOutput(float* const* out,int outputs,int offset,int first,i
         if (!out[ch]) continue;
         const int lane=(activeMonitor-1)%3;
         const int left=2+2*((activeMonitor-1)/3);
-        if (activeMonitor && lane==2) {
+        if (activeMonitor>=firstSolo) {
+            const auto& solo=solos[activeMonitor-firstSolo]->audio;
+            juce::FloatVectorOperations::copy(out[ch]+offset+i,solo.getReadPointer(ch,first+i),count-i);
+        } else if (activeMonitor && lane==2) {
             for (int j=i;j<count;++j) out[ch][offset+j]=.5f*(ring.getSample(left,first+j)-ring.getSample(left+1,first+j));
         } else if (!activeMonitor || ch==lane) {
             const int source=activeMonitor ? left+ch : ch;
@@ -176,8 +267,16 @@ void Playback::audioDeviceIOCallbackWithContext(const float* const*,int,float* c
     for (int ch=0; ch<outputs; ++ch) if (out[ch]) juce::FloatVectorOperations::clear(out[ch],count);
     if (!running || !primed || !outputAvailable || hardwareRate != streamRate) return;
     int a,n,b,m;
-    fifo.prepareToRead(count,a,n,b,m);
-    const int target=requestedMonitor.load();
+    int target=requestedMonitor.load();
+    int available=count;
+    if (target>=firstSolo) {
+        const auto ready=solos[target-firstSolo]->ready.load()-consumed.load();
+        // Continue the dry mix until a click during playback has primed its
+        // first block. A paused selection must start directly in solo.
+        if (ready<count && activeMonitor==0 && ready<streamLength-consumed.load()) target=0;
+        else available=int(std::clamp<juce::int64>(ready,0,count));
+    }
+    fifo.prepareToRead(available,a,n,b,m);
     if (target!=activeMonitor) { activeMonitor=target; rampLeft=std::max(1,int(.010*streamRate)); }
     renderOutput(out,outputs,0,a,n);
     if (m) renderOutput(out,outputs,n,b,m);

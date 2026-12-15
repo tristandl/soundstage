@@ -34,6 +34,7 @@ void PercussionView::listen(int selected) {
 void PercussionView::fullMix() { listen(-1); }
 void PercussionView::update(std::int64_t sample) {
     picture=sample; rate=playback.sampleRate();
+    mix.setToggleState(channel<0 && !playback.soloing(),dontSendNotification);
     const auto limit=playback.monitorRate()*.49;
     for (size_t i=0;i<stage::percussionBands.size();++i)
         band.setItemEnabled(int(i+1),stage::percussionBands[i].low<limit);

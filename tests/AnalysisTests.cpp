@@ -2,6 +2,7 @@
 #include "DisplayScene.h"
 #include "PlaybackTiming.h"
 #include "SpectralGeometry.h"
+#include "SpectralSolo.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -315,6 +316,42 @@ void visualTiming() {
     check(stage::pictureTime(1,250,4)==1.25 && stage::pictureTime(1,-250,4)==.75,"Signed picture advance");
     check(stage::pictureTime(0,-250,4)==0 && stage::pictureTime(4,250,4)==4,"Trim at transport limits");
 }
+void spectralSolo() {
+    using Solo=stage::SpectralSolo;
+    // Two simultaneous notes share the same quarter octave. Halfway through
+    // they exchange positions. Only the selected side should survive.
+    for (float pan : {-.6f,.6f}) {
+        stage::SongRegion region;
+        region.passage.pan=region.pan=pan;
+        region.shape[28]=region.passage.spectrum[28]=1.f; // 2560 Hz
+        Solo solo(rate,Solo::Target(region));
+        const auto l=std::cos((1+pan)*std::numbers::pi_v<float>/4);
+        const auto r=std::sin((1+pan)*std::numbers::pi_v<float>/4);
+        constexpr int hop=Solo::hop,half=64*hop;
+        std::array<float,hop> left{},right{},outL{},outR{};
+        double error[2]{},power[2]{};
+        for (int start=0;start<2*half+Solo::latency;start+=hop) {
+            for (int i=0;i<hop;++i) {
+                const auto t=start+i;
+                const auto primary=tone(t,t<half ? 2484.375f : 2625.f);
+                const auto other=tone(t,t<half ? 2625.f : 2484.375f);
+                const auto outside=tone(t,750);
+                left[i]=t<2*half ? .2f*(l*(primary+outside)+r*other) : 0;
+                right[i]=t<2*half ? .2f*(r*(primary+outside)+l*other) : 0;
+            }
+            solo.process(left.data(),right.data(),outL.data(),outR.data());
+            for (int i=0;i<hop;++i) {
+                const auto t=start+i-Solo::latency;
+                if (t<4*hop || std::abs(t-half)<4*hop || t>=2*half-4*hop) continue;
+                const auto reference=.2f*tone(t,t<half ? 2484.375f : 2625.f);
+                error[t/half]+=std::pow(outL[i]-l*reference,2)+std::pow(outR[i]-r*reference,2);
+                power[t/half]+=reference*reference;
+            }
+        }
+        for (int i=0;i<2;++i)
+            check(error[i]<.01*power[i],"Solo leaked the other side, shifted the target, or ignored a pan swap");
+    }
+}
 void mapping() {
     stage::Object o; o.directPower=.8f; o.reflectedPower=.2f; o.lowLoss=.3f; o.highLoss=.6f;
     o.relativeDb=-18; o.belowLoudestDb=-18; o.rmsDbfs=-28; o.delayedEvidence=.4f;
@@ -331,7 +368,7 @@ void mapping() {
 }
 int main() {
     try {
-        spatial(); groupingAndLifetime(); spectralInterval(); harmonicsAndOverlap(); panAndLevelGeometry(); directionalShakerCue(); timing(); visualTiming(); percussionHistory(); quietStereoDetail(); mapping();
+        spectralSolo(); spatial(); groupingAndLifetime(); spectralInterval(); harmonicsAndOverlap(); panAndLevelGeometry(); directionalShakerCue(); timing(); visualTiming(); percussionHistory(); quietStereoDetail(); mapping();
         std::cout<<"Passed stereo, spectral, level, tracking, silence, timing, lookahead and mapping checks.\n";
     } catch (const std::exception& ex) {std::cerr<<ex.what()<<"\n"; return 1;}
 }
