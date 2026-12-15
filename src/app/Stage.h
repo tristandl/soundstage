@@ -37,11 +37,12 @@ public:
     PartMonitor monitor;
     void namesChanged() { labelTracks.clear(); repaint(); }
     stage::Frame frame;
+    double songTime{};
     float coverage=.80f, sensitivity=50;
     int selection = 0;
     juce::String following;
     std::optional<stage::Object> pinned;
-    std::function<void(int)> onSelect;
+    std::function<void(int)> onSelect,onAssign;
     PartNames::Match labelFor(const stage::Object& o) const {
         if (mapping.stableParts) return songParts.visible(o.id-1) ? PartNames::Match{o.id-1,1,songParts.named(o.id-1)} : PartNames::Match{};
         return parts.match(o,frame.sample);

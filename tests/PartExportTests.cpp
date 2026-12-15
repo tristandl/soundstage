@@ -84,6 +84,19 @@ void timingSplit() {
         check(std::abs(original-children.a->getSample(0,i)-children.b->getSample(0,i))<.00002f &&
               std::abs(original-group.a->getSample(0,i))<.00002f,"Timing solos did not reconstruct their parent");
     }
+    auto early=target,late=target;
+    early.masks[0].span.end=5.;
+    late.masks[0].span.start=5.;
+    const auto moved=seek->render({early,late});
+    auto both=early;
+    both.masks.push_back(late.masks[0]);
+    const auto unionAudio=seek->render({both,target});
+    check(rms(moved.a,20000)>.01 && rms(moved.b,20000)<1.e-7 &&
+          rms(moved.a,65000)<1.e-7 && rms(moved.b,65000)>.01,
+          "Playhead-relative or device-rate timing moved the passage");
+    for (int i=0;i<seek->input.getNumSamples();++i)
+        check(std::abs(unionAudio.a->getSample(0,i)-unionAudio.b->getSample(0,i))<.00001f,
+              "Soloing both rows changed the sound across a local edit");
     std::vector<stage::TimingSplit::Spectrum> togetherOnly(400);
     for (int i=0;i<400;++i) {
         const float power=.05f+(i%23)/23.f;
@@ -170,6 +183,21 @@ void test(int length) {
         check(single.render(*source,go).wasOk(),"Multi-mute");
         auto both=read(single.destination);
         check(both.getRMSLevel(0,2048,2048)<.015 && both.getRMSLevel(1,2048,2048)<.015,"Overlapping mutes subtracted twice");
+    }
+    if (length>7000) {
+        auto passage=a;
+        passage.masks.front().span.end=.08;
+        single.tracks.front().target=passage;
+        check(single.render(*source,go).wasOk(),"Passage mute export");
+        auto muted=read(single.destination);
+        single.tracks.front().output=Filter::Output::stem;
+        check(single.render(*source,go).wasOk(),"Passage solo export");
+        auto stem=read(single.destination);
+        check(stem.getRMSLevel(0,500,1500)>.12 && stem.getRMSLevel(0,5500,1000)<1.e-7,
+              "WAV export ignored the edited range");
+        for (int ch=0;ch<2;++ch) for (int i=0;i<length;++i)
+            check(std::abs(stem.getSample(ch,i)+muted.getSample(ch,i)-original.getSample(ch,i))<.00001f,
+                  "The local mute and solo did not reconstruct the recording");
     }
     single.destination.replaceWithText("existing");
     check(single.render(*source,[](double p){return p<.6;}).failed() &&

@@ -455,7 +455,10 @@ void Stage::paint(juce::Graphics& g) {
         if (mapping.stableParts && mapping.labelMode==1 && match.index>=0) label=songParts.label(match.index);
         if (monitor.solos.contains(pinned->id-1)) label="S  "+label;
         if (monitor.mutes.contains(pinned->id-1)) label="M  "+label;
-        if (pinned->guide) label+="  position";
+        const auto status=mapping.stableParts ? songParts.status(pinned->id-1,songTime) : SongParts::Status::regular;
+        if (status==SongParts::Status::assigned) label+="  assigned here";
+        else if (status==SongParts::Status::outside) label+="  outside range";
+        else if (pinned->guide) label+="  position";
         else if (held) label+=missing ? "  last seen" : "  fading";
         const float tagWidth=std::min(w,16+label.length()*7.f);
         auto tag=juce::Rectangle<float>(std::clamp(anchor.x+12,x0,x1-tagWidth),
@@ -474,5 +477,9 @@ void Stage::paint(juce::Graphics& g) {
 }
 void Stage::mouseDown(const juce::MouseEvent& e) {
     for (auto i=hits.rbegin(); i!=hits.rend(); ++i)
-        if (i->second.contains(e.position)) { if (onSelect) onSelect(i->first); return; }
+        if (i->second.contains(e.position)) {
+            if (e.mods.isPopupMenu() && mapping.stableParts && onAssign) onAssign(i->first);
+            else if (onSelect) onSelect(i->first);
+            return;
+        }
 }

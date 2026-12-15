@@ -10,7 +10,8 @@ class SongParts {
 public:
     using Bounds=stage::SpectralSolo::Bounds;
     using Timing=std::shared_ptr<const stage::TimingSplit>;
-    struct Piece { int key; Bounds bounds; stage::TimingChoice timing{}; };
+    using Span=stage::SpectralSolo::Span;
+    struct Piece { int key; Bounds bounds; stage::TimingChoice timing{}; Span span{}; bool assigned=false; };
     struct Group {
         juce::String alias;
         bool hidden=false;
@@ -39,6 +40,13 @@ public:
     int recover(int detection);
     int addRegion(int region);
     bool merge(int from,int into,juce::String alias={});
+    // A negative destination creates a new part just for this passage.
+    int assign(int from,int into,Span range,double duration,juce::String newName={});
+    enum class Status { regular, assigned, outside };
+    Status status(int slot,double seconds) const;
+    bool overlaps(int slot,Span range) const;
+    bool crossesEdit(int slot,double before,double now) const;
+    const std::vector<Piece>& pieces(int i) const { return groups.at(size_t(i)).pieces; }
     std::optional<Cut> cuts(int i,Axis) const;
     using Targets=std::array<stage::SpectralSolo::Target,2>;
     Targets previewSplit(int i,Axis,float threshold) const;
@@ -58,7 +66,7 @@ public:
     std::optional<stage::Object> example(int i) const;
     // One strongest observation per scan result, before user corrections.
     using Measurements=std::vector<const stage::Object*>;
-    std::optional<stage::Object> measure(int i,const Measurements&,float coverage,double seconds=-1) const;
+    std::optional<stage::Object> measure(int i,const Measurements&,float coverage,double seconds=-1,double clock=-1) const;
     float priority(int i,float level) const;
 
 private:

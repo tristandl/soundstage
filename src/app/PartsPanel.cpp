@@ -1,9 +1,10 @@
 #include "PartsPanel.h"
+#include "PassageTime.h"
 #include <cmath>
 
 using namespace juce;
 namespace {
-constexpr int rowHeight=50;
+constexpr int rowHeight=47;
 String sideText(float pan) {
     if (std::abs(pan)<.025f) return "Centre";
     return String(pan<0 ? "L " : "R ")+String(roundToInt(100*std::abs(pan)));
@@ -21,6 +22,7 @@ struct PartsPanel::Row final : public Component,public SettableTooltipClient {
     String label,detail;
     bool selected=false,dimmed=false;
     int level=0;
+    SongParts::Status status=SongParts::Status::regular;
     Row(PartsPanel& owner,int i,double rate):panel(owner),slot(i) {
         auto& model=panel.model;
         const auto* r=model.passage(i);
@@ -45,7 +47,7 @@ struct PartsPanel::Row final : public Component,public SettableTooltipClient {
         jump.setTooltip("Jump to the measured example of "+label);
         jump.onClick=[this]{panel.action(Action::jump,slot);};
         more.setName("Edit "+label);
-        more.setTooltip("Rename, merge, split, export or hide");
+        more.setTooltip("Assign a passage, rename, merge, split, export or hide");
         more.onClick=[this]{panel.menu(slot,more);};
     }
     void resized() override {
@@ -70,7 +72,10 @@ struct PartsPanel::Row final : public Component,public SettableTooltipClient {
         }
         auto title=Rectangle<float>(15,3,float(mute.getX()-18),21);
         ink::text(g,label,title,14,selected || dimmed ? color : ink::paper,Justification::centredLeft,true);
-        ink::text(g,detail,title.translated(0,22).withTrimmedLeft(49),12,ink::muted);
+        const auto sub=title.translated(0,22).withTrimmedLeft(49);
+        if (status==SongParts::Status::assigned) ink::text(g,"Assigned here",sub,12,ink::mint);
+        else if (status==SongParts::Status::outside) ink::text(g,"Outside range",sub,12,ink::muted);
+        else ink::text(g,detail,sub,12,ink::muted);
         g.setColour(ink::line.withAlpha(.6f)); g.drawHorizontalLine(getHeight()-1,3,float(getWidth()-4));
     }
     void mouseEnter(const MouseEvent&) override {repaint();}
@@ -95,11 +100,14 @@ PartsPanel::PartsPanel(SongParts& parts):model(parts) {
     addAndMakeVisible(save);
     save.setTooltip("Export audio or save and load part edits");
     save.onClick=[this]{saveMenu();};
-    for (auto* b:{&undo,&redo,&hidden,&rename,&merge,&split}) addAndMakeVisible(*b);
+    for (auto* b:{&undo,&redo,&hidden,&rename,&merge,&split,&assign}) addAndMakeVisible(*b);
     undo.onClick=[this]{action(Action::undo,current);};
     redo.onClick=[this]{action(Action::redo,current);};
     hidden.onClick=[this]{recoverMenu();};
     rename.onClick=[this]{action(Action::rename,current);};
+    assign.onClick=[this]{action(Action::assign,current);};
+    assign.setTooltip("Move the selected sound to another part for just this passage. You can also right-click a box.");
+    merge.setTooltip("Combine two parts throughout the song");
     merge.onClick=[this]{chooseOther(merge);};
     split.onClick=[this]{action(Action::split,current);};
 }
@@ -110,10 +118,14 @@ void PartsPanel::rebuild(double rate) {
     ++generation;
     const auto y=viewport.getViewPositionY();
     rows.clear();
-    int off=0;
+    int off=0,merged=0;
     for (int i=0;i<model.size();++i) {
         if (!model.exists(i)) continue;
         if (!model.visible(i)) {++off; continue;}
+        std::set<int> full;
+        for (const auto& piece:model.pieces(i))
+            if (piece.span==SongParts::Span{}) full.insert(piece.key);
+        if (full.size()>1) merged+=int(full.size())-1;
         auto& row=rows.emplace_back(std::make_unique<Row>(*this,i,rate));
         content.addAndMakeVisible(*row);
     }
@@ -121,13 +133,14 @@ void PartsPanel::rebuild(double rate) {
     std::stable_sort(rows.begin(),rows.end(),[&](const auto& a,const auto& b){
         return model.source(a->slot)<model.source(b->slot);
     });
+    counts=String(model.detections().foundCount())+" detected     "+String(merged)+" merged     "+String(off)+" hidden";
     hidden.setButtonText(off>0 ? "Recover "+String(off) : String("Recover..."));
     hidden.setTooltip("Restore hidden parts or recover an original detection from a merge, rename or split");
     hidden.setEnabled(bool(model.detections().song()));
     undo.setEnabled(model.canUndo()); redo.setEnabled(model.canRedo());
     resized(); viewport.setViewPosition(0,y); repaint();
 }
-void PartsPanel::update(const std::vector<float>& meters,int selected,int percent,const PartMonitor& monitor) {
+void PartsPanel::update(const std::vector<float>& meters,int selected,int percent,const PartMonitor& monitor,double seconds) {
     const auto& muted=monitor.mutes;
     current=selected;
     if (progress!=percent || mutedCount!=int(muted.size())) {
@@ -136,6 +149,7 @@ void PartsPanel::update(const std::vector<float>& meters,int selected,int percen
     save.setEnabled(percent==100); all.setVisible(percent==100);
     rename.setEnabled(model.visible(current));
     split.setEnabled(model.visible(current));
+    assign.setEnabled(model.visible(current));
     merge.setEnabled(model.visible(current) && rows.size()>1);
     for (auto& row:rows) {
         const bool pick=row->slot==current;
@@ -147,7 +161,9 @@ void PartsPanel::update(const std::vector<float>& meters,int selected,int percen
             row->solo.setButtonText(audition ? "Off" : "Solo");
         }
         const int level=row->slot<int(meters.size()) ? roundToInt(30*meters[size_t(row->slot)]) : 0;
-        if (row->level!=level || row->selected!=pick || row->dimmed!=dim) {
+        const auto status=model.status(row->slot,seconds);
+        if (row->level!=level || row->selected!=pick || row->dimmed!=dim || row->status!=status) {
+            row->status=status;
             row->dimmed=dim;
             row->level=level; row->selected=pick; row->repaint();
         }
@@ -162,15 +178,16 @@ void PartsPanel::reveal(int slot) {
 }
 void PartsPanel::paint(Graphics& g) {
     const String title=progress<0 ? "Scan unavailable" : progress<100 ? "Scanning "+String(progress)+"%"
-        : String(rows.size())+" in song";
-    ink::text(g,title,{4,1,float(getWidth()-8),23},14,ink::mint,Justification::centredLeft,true);
+        : String(rows.size())+(content.getHeight()>viewport.getHeight() ? " in song  (scroll)" : " in song");
+    ink::text(g,title,{4,1,float(all.isVisible() ? all.getX()-8 : getWidth()-8),23},14,ink::mint,Justification::centredLeft,true);
 
+    if (progress==100) ink::text(g,counts,{4,27,float(getWidth()-8),18},12,ink::muted);
     if (rows.empty() && progress==100) ink::text(g,model.size()>0 ? "Use Recover to restore parts" : "No matches in this song",
         viewport.getBounds().toFloat(),14,ink::muted,Justification::centred);
 }
 void PartsPanel::resized() {
     auto r=getLocalBounds();
-    auto header=r.removeFromTop(30).withHeight(25);
+    auto header=r.removeFromTop(48).withHeight(25);
     save.setBounds(header.removeFromRight(66)); header.removeFromRight(5);
     all.setBounds(header.removeFromRight(76));
     all.setVisible(progress==100);
@@ -182,7 +199,13 @@ void PartsPanel::resized() {
         r.removeFromBottom(5);
     };
     buttons(undo,redo,hidden);
-    buttons(rename,merge,split);
+    auto editLine=r.removeFromBottom(28);
+    const int width=(editLine.getWidth()-12)*2/9;
+    for (auto* button:{&rename,&merge,&split}) {
+        button->setBounds(editLine.removeFromLeft(width)); editLine.removeFromLeft(4);
+    }
+    assign.setBounds(editLine);
+    r.removeFromBottom(5);
     viewport.setBounds(r);
     content.setSize(std::max(1,r.getWidth()-8),rowHeight*int(rows.size()));
     int y=0;
@@ -207,8 +230,21 @@ void PartsPanel::saveMenu() {
 void PartsPanel::menu(int i,Component& anchor) {
     PopupMenu popup;
     popup.addSectionHeader(model.label(i));
+    popup.addItem(6,"Assign here...");
+    PopupMenu spans;
+    const auto& pieces=model.pieces(i);
+    for (int k=0;k<int(pieces.size());++k) {
+        const auto& p=pieces[size_t(k)];
+        if (p.span==SongParts::Span{}) continue;
+        const auto& raw=model.detections();
+        for (int j=0;j<raw.size();++j) if (auto* r=raw.passage(j);r && r->key==p.key) {
+            spans.addItem(10+k,(p.assigned ? String("Assigned   ") : String{})+passage::stamp(p.span.start)+" - "+(std::isfinite(p.span.end) ? passage::stamp(p.span.end) : "end")+"    "+raw.label(j));
+            break;
+        }
+    }
+    if (spans.getNumItems()) popup.addSubMenu("Jump to passage",spans);
     popup.addItem(1,"Rename...");
-    popup.addItem(2,"Merge into...",rows.size()>1);
+    popup.addItem(2,"Merge for whole song...",rows.size()>1);
     popup.addItem(3,"Split...");
     popup.addSeparator();
     popup.addItem(5,"Export WAV...");
@@ -216,7 +252,9 @@ void PartsPanel::menu(int i,Component& anchor) {
     popup.showMenuAsync(PopupMenu::Options().withTargetComponent(&anchor),
         [safe=SafePointer<PartsPanel>(this),i,revision=generation](int id){
             if (!safe || !id || safe->generation!=revision) return;
-            if (id==2) {
+            if (id>=10) safe->action(Action::jumpSpan,i,id-10);
+            else if (id==6) safe->action(Action::assign,i);
+            else if (id==2) {
                 safe->current=i;
                 safe->chooseOther(*safe);
             } else safe->action(id==1 ? Action::rename : id==3 ? Action::split : id==5 ? Action::exportOne : Action::hide,i);

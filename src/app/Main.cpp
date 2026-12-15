@@ -311,6 +311,7 @@ public:
             else if (id>0 && id!=surveyBox) { clearSelection(); currentId=id; manualSelection=true; }
         };
         selector.setName("Inspect object");
+        stage.onAssign=[this](int id){editAction(PartsPanel::Action::assign,id-1,-1);};
         stage.onSelect=[this](int id){
             if (id==surveyBox) return;
             if (stage.mapping.stableParts) { togglePart(id); panel.reveal(id-1); }
@@ -419,8 +420,9 @@ public:
         String count=shown+" / "+String(sceneSettings.objectLimit())+" bars";
         if (stage.mapping.stableParts) {
             const int guides=int(std::count_if(stage.frame.objects.begin(),stage.frame.objects.end(),[](auto& o){return o.guide;}));
-            count=stage.parts.song() ? shown+" on stage" : String{};
-            if (guides) count=shown+" incl. "+String(guides)+" outlines";
+            const String active(int(stage.frame.objects.size())-guides);
+            count=stage.parts.song() ? active+" of "+String(stage.songParts.count())+" on stage" : String{};
+            if (guides) count=active+" + "+String(guides)+(guides==1 ? " outline" : " outlines");
         }
         ink::text(g,energyOnly() ? "Energy only" : count,view.toFloat().withHeight(39),13,ink::muted,
                   Justification::centredRight);
@@ -537,8 +539,7 @@ private:
             if (manualSelection || focusPart>=0) menu.addItem(map.size()+1,"Stop following");
             menu.addSectionHeader(String(map.count())+" parts in this song");
             for (int i=0;i<map.size();++i) if (map.visible(i)) {
-                const auto* r=map.passage(i);
-                menu.addItem(i+1,map.label(i)+"    "+timecode(r->sample/player.sampleRate()),true,currentId==i+1);
+                menu.addItem(i+1,map.label(i)+"    "+timecode(map.exampleTime(i,player.sampleRate())),true,currentId==i+1);
             }
             bool header=false;
             for (int i=0;i<parts.nameCount();++i) if (!parts.passage(i)) {
@@ -669,6 +670,7 @@ private:
         }
         if (percussion.isVisible()) percussion.update(stage.frame.sample);
         stage.stableStatus.clear();
+        stage.songTime=player.sampleRate()>0 ? stage.frame.sample/player.sampleRate() : 0.;
         if (stage.mapping.stableParts) {
             const int preferred=focusPart>=0 ? focusPart : manualSelection ? currentId-1 : -1;
             const int found=stage.songParts.count();
@@ -726,7 +728,7 @@ private:
             repaint();
         }
         solo.setEnabled(player.monitoringParts() || (canSolo && stage.songParts.visible(currentId-1)));
-        if (partsOpen) panel.update(stable.meters(),currentId-1,percent,stage.monitor);
+        if (partsOpen) panel.update(stable.meters(),currentId-1,percent,stage.monitor,stage.songTime);
         play.setButtonText(player.playing()?"Pause":"Play");
         play.setEnabled(player.duration()>0 && player.deviceError().isEmpty());
         if (!dragging && player.duration()>0) timeline.setValue(player.position()/player.duration(),dontSendNotification);
@@ -942,10 +944,14 @@ private:
             case Action::solo: togglePart(i+1); break;
             case Action::mute: togglePart(i+1,true); break;
             case Action::select:
+            case Action::jumpSpan:
             case Action::jump: {
                 focusPart=-1; stage.following.clear();
                 manualSelection=true; currentId=i+1;
-                if (action==Action::jump) {
+                if (action==Action::jumpSpan) {
+                    player.seek(map.pieces(i).at(size_t(other)).span.start);
+                    panel.reveal(i);
+                } else if (action==Action::jump) {
                     const auto rate=player.sampleRate();
                     const auto halfHop=std::min(.0075,config.fftSize/(4*rate));
                     player.seek(map.exampleTime(i,rate)+halfHop-trimMs*.001);
@@ -960,6 +966,20 @@ private:
                 break;
             case Action::merge:
                 mergeParts(i,other);
+                break;
+            case Action::assign:
+                PartsPanel::assignDialog(*this,player,map,i,
+                    [safe=Component::SafePointer<MainView>(this),rev=revision,i](int to,SongParts::Span range,String name) {
+                        if (!safe || rev!=safe->revision) return;
+                        const int dest=safe->stage.songParts.assign(i,to,range,safe->player.duration(),name);
+                        if (dest<0) return;
+                        auto& monitor=safe->stage.monitor;
+                        if (monitor.solos.erase(i)) {
+                            monitor.solos.insert(dest);
+                            monitor.mutes.erase(dest);
+                        }
+                        safe->afterEdit(dest);
+                    });
                 break;
             case Action::split:
                 PartsPanel::splitDialog(*this,player,map,i,

@@ -1,6 +1,7 @@
 #pragma once
 #include "SongIndex.h"
 #include "TimingSplit.h"
+#include <limits>
 
 namespace stage {
 // A selected region contributes its recurring spectral shape and measured
@@ -16,6 +17,13 @@ public:
         }
         bool operator==(const Bounds&) const = default;
     };
+    // Half-open range on the recording clock. An unbounded end follows
+    // the original sound all the way through the last synthesis window.
+    struct Span {
+        double start=0,end=std::numeric_limits<double>::infinity();
+        bool contains(double t) const { return start<=t && t<end; }
+        bool operator==(const Span&) const = default;
+    };
     struct Mask {
         BandPowers shape{};
         float pan{},spread{};
@@ -24,6 +32,7 @@ public:
         int key{};
         bool pitched{};
         TimingChoice timing;
+        Span span;
     };
     struct Target {
         std::vector<Mask> masks;

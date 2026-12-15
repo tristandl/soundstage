@@ -48,6 +48,8 @@ struct SpectralSolo::Impl {
         bool pitched{};
         float pan,spread,leftGain,rightGain;
         Bounds bounds;
+        Span span;
+        bool active{};
     };
     // The two sides of a timing split share one parent spectral selection.
     // Smooth each selection before applying complementary time-varying
@@ -80,6 +82,7 @@ struct SpectralSolo::Impl {
             }
             auto& profile=layer->profiles[mask.timing.second].emplace_back();
             profile.bounds=mask.bounds;
+            profile.span=mask.span;
             profile.notes=mask.notes;
             profile.key=mask.key;
             profile.pitched=mask.pitched;
@@ -147,7 +150,15 @@ struct SpectralSolo::Impl {
         if (next!=slices.begin()) blend(*std::prev(next));
     }
     void select(std::vector<Profile>& profiles,Gains& gain,double seconds) {
-        for (auto& p:profiles) if (p.notes) guide(p,seconds);
+        // Check ownership at the centre of the same window used for note
+        // guidance. Overlap-add crossfades the handover over one FFT window.
+        bool any=false;
+        for (auto& p:profiles) {
+            p.active=p.span.contains(std::max(0.,seconds));
+            any|=p.active;
+            if (p.active && p.notes) guide(p,seconds);
+        }
+        if (!any) { gain.fill(0); return; }
         for (int k=1;k<size/2;++k) {
             const auto l=left.spectrum[k],r=right.spectrum[k];
             const float a=std::norm(l),b=std::norm(r);
@@ -155,6 +166,7 @@ struct SpectralSolo::Impl {
             const float balance=4/std::numbers::pi_v<float>*std::atan2(std::sqrt(b),std::sqrt(a))-1;
             float best=0;
             for (const auto& p:profiles) {
+                if (!p.active) continue;
                 const float weight=p.notes ? std::clamp(p.guided[k],0.f,1.f) : p.weights[k];
                 if (weight<=0 || !p.bounds.includes(float(k*rate/size),balance)) continue;
                 const float distance=(balance-p.pan)/p.spread;

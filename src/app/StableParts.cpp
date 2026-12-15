@@ -34,10 +34,12 @@ std::vector<stage::Object> StableParts::boxes(const SongParts& map,const std::de
         }
         for (size_t i=0;i<activity.size();++i) {
             if (!map.visible(int(i))) continue;
-            const auto observed=map.measure(int(i),strongest,coverage,std::max(0.,first->energySample/rate));
+            auto& a=activity[i];
+            const auto clock=std::max(0.,first->sample/rate);
+            if (a.lastHit && map.crossesEdit(int(i),*a.lastHit/rate,clock)) a={};
+            const auto observed=map.measure(int(i),strongest,coverage,std::max(0.,first->energySample/rate),clock);
             if (!observed) continue;
             const auto& measured=*observed;
-            auto& a=activity[i];
             const auto elapsed=a.lastHit ? first->sample-*a.lastHit : horizon;
             const float dt=float(elapsed/rate);
             const float fall=42.f*dt/holdSeconds;
@@ -57,7 +59,10 @@ std::vector<stage::Object> StableParts::boxes(const SongParts& map,const std::de
     }
     std::vector<stage::Object> result;
     for (size_t i=0;i<activity.size();++i) {
-        const auto& a=activity[i];
+        auto& a=activity[i];
+        // Don't hold a box or smooth its old spectrum past a local edit,
+        // even when there was no new observation on the boundary.
+        if (a.lastHit && map.crossesEdit(int(i),*a.lastHit/rate,sample/rate)) a={};
         if (!a.lastHit || sample-*a.lastHit>=horizon) continue;
         auto box=a.shape;
         box.id=int(i)+1;
@@ -104,7 +109,9 @@ std::vector<stage::Object> StableParts::boxes(const SongParts& map,const std::de
     // Draw its location without inventing activity or feeding the meters.
     for (int i=0;i<slots;++i) {
         auto& a=activity[size_t(i)];
-        if (a.visible || (!showAll && !monitor.contains(i) && selectedPart!=i) || !map.visible(i)) continue;
+        if (a.visible || !map.visible(i)) continue;
+        if (!showAll && !monitor.contains(i) && selectedPart!=i &&
+            map.status(i,sample/rate)!=SongParts::Status::assigned) continue;
         if (!a.lastHit && !a.example) a.example=map.example(i).value_or(map.passage(i)->passage);
         auto& guide=result.emplace_back(a.lastHit ? a.shape : *a.example);
         guide.id=i+1;

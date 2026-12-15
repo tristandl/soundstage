@@ -46,7 +46,9 @@ GitHub Actions builds and tests the app for Apple Silicon on macOS 13 or later. 
 
 ## Identify the parts in a recording
 
-Open a stereo file and wait for the local scan. **In song** counts the entries across the whole recording, excluding hidden rows. **On stage** counts the boxes here, including brief holds. Scroll the **Parts** list to reach every entry. Its meters follow the original mix throughout playback.
+Open a stereo file and wait for the local scan. **In song** counts the rows across the recording, excluding hidden parts. Scroll the **Parts** list to reach all of them. **On stage** counts current and briefly held matches, subject to Sensitivity. Outlines are counted separately. Seeing six boxes in a song with 17 parts is normal.
+
+**Detected** counts the scan results. **Merged** counts extra detections combined into visible rows for the whole song. **Hidden** counts rows you can restore. Renaming by itself keeps the same number of parts. Splits and new passage-only parts can add rows. Use **Recover…** to see where a detection went before changing any names.
 
 - **Show all** bypasses the sensitivity limit. An outline marks the last position or a measured example when the detector has no current match. Selected, soloed and muted parts keep a position even with Show all off. A spectral selection can still pick up audio while the tracker has no confident match.
 - **Solo** adds a part to the group you hear. Click **Off** to remove just that part. **Mute** takes a part out of the mix. Mute as many as you like. On the same row, turning one on clears the other. Muted boxes turn grey. While any solos are active, everything outside the solo group turns grey and the solos take priority. Releasing the last solo returns to the remaining mutes. **Full mix** clears both groups. Playback choices are temporary.
@@ -54,6 +56,18 @@ Open a stereo file and wait for the local scan. **In song** counts the entries a
 - Double-click the name or choose **Name…** to label a part. A question mark marks a guess. **Merge…** combines several sounds, keeping their separate stereo and spectral profiles. A merged solo uses the same union as soloing those rows together. Giving two rows the same name offers **Merge**, **Keep separate** or **Cancel**.
 - Choose **Split…** to try separating two sounds in one part. You can listen before you change anything.
 - **… → Hide part** removes a false detection. **Recover…** lists hidden rows and shows which row contains each original detection. Pick one to pull it out of a merge or reassemble its split pieces without discarding unrelated edits. Check **Other bass and low sounds** for additional low-frequency candidates when available. **Undo** and **Redo** let you compare corrections. The last 32 edits can be undone.
+
+### Assign a sound for one passage
+
+If a Horns solo catches an organ tail in the intro, you can send that sound to Organ just for the intro.
+
+1. Right-click the **Horns** box, or select its row and click **Assign here…**. The song waits at the playhead. You can also open the editor from the row’s **…** menu.
+2. Choose **Organ** in **Move to**, or choose **New part…** and type a name to create a row that exists only during the passage.
+3. The initial selection covers four seconds around the playhead. Drag across the source waveform to narrow it. To mark the intro, pause where it ends and choose **Start to here**. You can also type start and end times in seconds or minutes and seconds. For a long selection, check the duration at the bottom. **Hear start** and **Hear end** move the four-second listening loop to either boundary.
+4. Click **Source** to hear what the Horns mask picks up. With an existing destination, **Before** and **After** compare the Organ solo at the same point in the loop. Only the highlighted interval changes. **Assign passage** saves the edit. **Cancel** and Escape leave the layout untouched.
+5. During playback, **Assigned here** marks the destination. An outline keeps it clickable even in a gap in the scan. **Outside range** means the source row has no material assigned at that time. Use **… → Jump to passage** to revisit a range or **Undo** to reverse the edit.
+
+The edit moves the selected row’s entire spectral selection during that interval, including earlier splits and merges. The stage, Solo, Mute and WAV export use the same time ranges. If the source was soloed, its solo follows the destination. The audio windows overlap briefly at the edges. Later horn phrases keep their original assignment. The edit leaves the recording and the instrument detector unchanged. If two instruments occupy the same box at the same time, try **Split…** first.
 
 ### Try a split by ear
 
@@ -74,7 +88,7 @@ Open **Parts → Save…** to export the selected part, all listed parts, or the
 
 Each stereo WAV spans the full recording at its original sample rate, in 32-bit floating point. Drop the files at the same start time in a DAW. The listening boost is omitted. Each mask is applied independently, so shared sounds can occur in more than one WAV. Adding every stem together can change the balance. A stem and its complementary muted mix reconstruct the source.
 
-**Save part edits…** writes a portable JSON file with names, search list, merges, splits, hidden rows and undo history. Open the original recording or an exact copy and choose **Load part edits…**. The layout contains no audio. Version 0.14 or later is needed to read timing splits. Loading asks before replacing your edits.
+**Save part edits…** writes a portable JSON file with names, search list, passage assignments, merges, splits, hidden rows and undo history. Open the original recording or an exact copy and choose **Load part edits…**. The layout contains no audio. Version 0.14 or later is needed to read timing splits. Loading asks before replacing your edits.
 
 Soundstage also saves edits locally for each recording. On Mac they live in `~/Library/Application Support/Soundstage/Parts/`. The recording stays untouched. Moving, renaming or replacing it starts a fresh local layout. Use a portable edits file to transfer your work. The built-in reference mix keeps changes for the current session unless you export them.
 

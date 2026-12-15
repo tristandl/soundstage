@@ -1,4 +1,5 @@
 #include "../src/app/StableParts.h"
+#include "../src/app/PassageTime.h"
 #include "../src/core/DisplayScene.h"
 #include <iostream>
 #include <numbers>
@@ -209,6 +210,10 @@ void intermittentHorns() {
           "A one-frame coincidence or unrelated sound kept the horns on stage between phrases");
 }
 void editSongParts() {
+    check(passage::parseTime("0:07.250")==7.25 && passage::parseTime("65.25")==65.25 &&
+          passage::stamp(59.9999)=="1:00.000" && passage::parseTime("1:60")<0 &&
+          passage::parseTime("2..8")<0 && passage::parseTime("")<0,
+          "Passage times should accept seconds or minutes and seconds");
     auto a=tone(16,-.4f),b=tone(28,.55f);
     a.bins=std::make_shared<stage::Contributions>(stage::Contributions{{292,-.61f,.0005f},{343,-.19f,.0005f}});
     b.bins=std::make_shared<stage::Contributions>(stage::Contributions{{2560,.55f,.001f}});
@@ -230,6 +235,62 @@ void editSongParts() {
     auto timing=std::make_shared<stage::TimingSplit>();
     timing->step=.5; timing->example={.5,1.5}; timing->balance={255,255,0,0};
     timing->a[62]=1; timing->b[66]=1;
+    {
+        SongParts local=map;
+        SongParts::Measurements now(size_t(raw.size()),nullptr);
+        now[size_t(local.source(left))]=&a;
+        now[size_t(local.source(right))]=&b;
+        check(local.assign(left,right,{0,3},3)<0 && local.assign(left,right,{2,1},3)<0 &&
+              local.assign(left,left,{0,1},3)<0 && local.assign(left,right,{0,4},3)<0,
+              "Invalid assignment or whole-song merge accepted as a passage");
+        check(local.assign(left,right,{.5,1.5},3)==right && local.count()==2 &&
+              local.name(left)=="Congas" && local.name(right)==map.name(right),
+              "A local correction changed whole-song identities");
+        check(local.measure(left,now,.8,.49) && !local.measure(left,now,.8,.5) &&
+              !local.measure(left,now,.8,1.49) && local.measure(left,now,.8,1.5) &&
+              local.measure(right,now,.8,1)->lowHz==292 && local.measure(right,now,.8,1.5)->lowHz==b.lowHz,
+              "A passage did not move both edges of the selected spectrum");
+        check(local.target(left).masks.size()==2 && local.target(right).masks.back().span==SongParts::Span{.5,1.5}
+              && local.assign(left,right,{.6,1.4},3)<0,"A second move duplicated audio");
+        StableParts stage;
+        std::deque<stage::Frame> frames{{450,{a,b},450},{550,{a,b},550},{1450,{a,b},1450},{1500,{a,b},1500}};
+        auto boxes=[&](int t){return stage.boxes(local,frames,t,1000,2,8,-1);};
+        check(boxes(450).size()==2,"A local edit changed the earlier stage");
+        const auto boundary=boxes(500);
+        check(boundary.size()==1 && boundary.front().guide && boundary.front().id==right+1,
+              "Hold crossed the start of an edit or a passage guide was missing");
+        const auto inside=boxes(1450);
+        check(inside.size()==1 && inside.front().id==right+1 && std::abs(inside.front().lowHz-292)<.001f,
+              "Two boxes survived during an assigned passage");
+        auto later=boxes(1500);
+        check(later.size()==2 && std::find_if(later.begin(),later.end(),[&](auto& o) {
+            return o.id==right+1 && o.lowHz==b.lowHz;
+        })!=later.end(),"The new spectrum lingered after the edit");
+        SongParts loaded(raw);
+        check(loaded.restore(juce::JSON::parse(juce::JSON::toString(local.save()))) &&
+              loaded.status(right,1)==SongParts::Status::assigned &&
+              loaded.status(left,1)==SongParts::Status::outside && loaded.status(right,2)==SongParts::Status::regular &&
+              !loaded.measure(left,now,.8,1) && loaded.measure(left,now,.8,2) &&
+              loaded.undo() && loaded.measure(left,now,.8,1) && loaded.redo() && !loaded.measure(left,now,.8,1),
+              "Passage or undo history lost on reload");
+        check(!loaded.restore(juce::JSON::parse(R"([[["",false,[[1,0,20001,-1,2,[1,0,true]]]]]])")) &&
+              !loaded.measure(left,now,.8,1),"Invalid time metadata damaged the layout");
+        check(loaded.merge(left,right) && loaded.target(right).masks.size()==2 &&
+              loaded.pieces(right).back().span==SongParts::Span{},"Merging a local correction did not reunite the pieces");
+        check(local.assign(left,right,{0,.5},3)==right && local.target(right).masks.size()==2 &&
+              local.target(right).masks.back().span==SongParts::Span{0,1.5} && local.exampleTime(left,1000)>=1.5,
+              "Adjacent assignments should join and update the source jump time");
+        const int tail=local.assign(left,-1,{2.5,3},3,"Tail");
+        check(tail>=0 && local.count()==3 && local.name(tail)=="Tail" && local.exampleTime(tail,1000)>=2.5 &&
+              local.measure(tail,now,.8,2.7) && !local.measure(tail,now,.8,2.4) &&
+              local.merge(tail,left) && local.target(left).masks.size()==1,
+              "Creating or rejoining a passage-only part failed");
+        SongParts cut=map;
+        const auto upper=cut.split(left,SongParts::Axis::frequency,320);
+        check(cut.assign(upper,right,{0,1},3)==right && cut.target(right).masks.back().bounds.low==320 &&
+              cut.measure(left,now,.8,.5)->highHz==292 && cut.measure(right,now,.8,.5)->lowHz==343 &&
+              cut.measure(upper,now,.8,2)->lowHz==343,"A passage discarded an earlier frequency cut");
+    }
     const auto initial=juce::JSON::toString(map.save());
     auto trialTiming=map.previewTiming(left,timing);
     check(trialTiming[0].masks.front().timing.model==timing && trialTiming[1].masks.front().timing.second &&
@@ -246,6 +307,11 @@ void editSongParts() {
     check(timedCopy.restore(juce::JSON::parse(juce::JSON::toString(map.save()))) &&
           timedCopy.target(left).masks.front().timing.model->balance==timing->balance &&
           timedCopy.target(timed).masks.front().timing.second,"Saved timing model missing or reversed");
+    check(timedCopy.assign(timed,right,{1,2},3)==right &&
+          timedCopy.restore(juce::JSON::parse(juce::JSON::toString(timedCopy.save()))) &&
+          timedCopy.target(right).masks.back().timing.second &&
+          timedCopy.target(right).masks.back().span==SongParts::Span{1,2} && timedCopy.undo(),
+          "Passage metadata lost one side of a timing split");
     check(timedCopy.merge(timed,left) && timedCopy.canSplitByTiming(left) && timedCopy.target(left).masks.size()==1 &&
           timedCopy.undo() && timedCopy.visible(timed) && timedCopy.redo() && !timedCopy.visible(timed),
           "Rejoining a timing split lost its original profile or history");
