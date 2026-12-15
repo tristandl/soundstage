@@ -35,7 +35,7 @@ void SongParts::sync() {
     sources.clear();
     if (!raw.song()) return;
     std::set<int> present;
-    for (const auto& g:groups) for (auto piece:g.pieces) present.insert(piece.key);
+    for (const auto& g:groups) for (const auto& piece:g.pieces) present.insert(piece.key);
     raw.retainRegions(present);
     const bool fresh=groups.empty();
     if (fresh) groups.resize(size_t(raw.size()));
@@ -55,7 +55,7 @@ int SongParts::lookup(int key) const {
 }
 int SongParts::source(int i) const {
     if (i>=0 && i<size())
-        for (auto piece:groups[size_t(i)].pieces)
+        for (const auto& piece:groups[size_t(i)].pieces)
             if (int base=lookup(piece.key);base>=0) return base;
     return -1;
 }
@@ -75,6 +75,14 @@ const stage::SongRegion* SongParts::passage(int i) const {
         if (power>bestPower) {best=r; bestPower=power;}
     }
     return best;
+}
+double SongParts::exampleTime(int i,double sampleRate) const {
+    if (const auto* r=passage(i)) {
+        for (const auto& piece:groups[size_t(i)].pieces)
+            if (piece.key==r->key && piece.timing.model) return piece.timing.model->example[piece.timing.second];
+        return r->sample/sampleRate;
+    }
+    return 0.;
 }
 String SongParts::name(int i) const {
     if (!exists(i)) return {};
@@ -121,7 +129,7 @@ std::vector<int> SongParts::owners(int detection) const {
     const auto* r=raw.passage(detection);
     if (!r) return result;
     for (int i=0;i<size();++i)
-        for (auto piece:groups[size_t(i)].pieces)
+        for (const auto& piece:groups[size_t(i)].pieces)
             if (piece.key==r->key) { result.push_back(i); break; }
     return result;
 }
@@ -168,7 +176,13 @@ bool SongParts::merge(int from,int into,String alias) {
         for (size_t j=i+1;j<pieces.size();) {
             auto& a=pieces[i].bounds;
             const auto& b=pieces[j].bounds;
-            if (pieces[i].key==pieces[j].key &&
+            auto& t=pieces[i].timing;
+            const auto& u=pieces[j].timing;
+            if (pieces[i].key==pieces[j].key && a==b && t.model && t.model==u.model && t.second!=u.second) {
+                t={};
+                pieces.erase(pieces.begin()+j);
+                j=i+1;
+            } else if (pieces[i].key==pieces[j].key && t==u &&
                 ((a.left==b.left && a.right==b.right && (a.high==b.low || a.low==b.high)) ||
                  (a.low==b.low && a.high==b.high && (a.right==b.left || a.left==b.right)))) {
                 a={std::min(a.low,b.low),std::max(a.high,b.high),std::min(a.left,b.left),std::max(a.right,b.right)};
@@ -185,7 +199,7 @@ bool SongParts::merge(int from,int into,String alias) {
 std::optional<SongParts::Cut> SongParts::cuts(int i,Axis axis) const {
     if (!visible(i)) return {};
     stage::Contributions bins;
-    for (auto piece:groups[size_t(i)].pieces) {
+    for (const auto& piece:groups[size_t(i)].pieces) {
         const auto* r=raw.passage(lookup(piece.key));
         if (!r || !r->passage.bins) continue;
         for (auto b:*r->passage.bins)
@@ -202,7 +216,7 @@ std::array<SongParts::Group,2> SongParts::partition(int i,Axis axis,float thresh
     const bool hz=axis==Axis::frequency;
     const auto prefix=name(i);
     Group lo{prefix+(hz ? " low" : " A")},hi{prefix+(hz ? " high" : " B")};
-    for (auto piece:groups[size_t(i)].pieces) {
+    for (const auto& piece:groups[size_t(i)].pieces) {
         auto lower=piece,upper=piece;
         auto& end=hz ? lower.bounds.high : lower.bounds.right;
         auto& begin=hz ? upper.bounds.low : upper.bounds.left;
@@ -214,8 +228,11 @@ std::array<SongParts::Group,2> SongParts::partition(int i,Axis axis,float thresh
     return {std::move(lo),std::move(hi)};
 }
 void SongParts::addTo(stage::SpectralSolo::Target& target,const Group& group) const {
-    for (auto piece:group.pieces)
-        if (auto* r=raw.passage(lookup(piece.key))) target.add(*r,piece.bounds);
+    for (const auto& piece:group.pieces)
+        if (auto* r=raw.passage(lookup(piece.key))) {
+            target.add(*r,piece.bounds);
+            target.masks.back().timing=piece.timing;
+        }
 }
 SongParts::Targets SongParts::previewSplit(int i,Axis axis,float threshold) const {
     Targets pair;
@@ -227,10 +244,36 @@ SongParts::Targets SongParts::previewSplit(int i,Axis axis,float threshold) cons
 int SongParts::split(int i,Axis axis,float threshold) {
     const auto cut=cuts(i,axis);
     if (!cut || !std::isfinite(threshold) || threshold<cut->low || threshold>cut->high) return -1;
-    auto [lo,hi]=partition(i,axis,threshold);
+    return keep(i,partition(i,axis,threshold));
+}
+bool SongParts::canSplitByTiming(int i) const {
+    if (!visible(i)) return false;
+    const auto& pieces=groups[size_t(i)].pieces;
+    return std::none_of(pieces.begin(),pieces.end(),[](const auto& p){return bool(p.timing.model);});
+}
+std::array<SongParts::Group,2> SongParts::timedGroups(int i,Timing model) const {
+    std::array<Group,2> pair{groups[size_t(i)],groups[size_t(i)]};
+    for (int side=0;side<2;++side) {
+        pair[side].alias=name(i)+(side ? " B" : " A");
+        for (auto& piece:pair[side].pieces) piece.timing={model,side==1};
+    }
+    return pair;
+}
+SongParts::Targets SongParts::previewTiming(int i,Timing model) const {
+    Targets pair;
+    if (!model || !canSplitByTiming(i)) return pair;
+    const auto children=timedGroups(i,model);
+    for (size_t side=0;side<2;++side) addTo(pair[side],children[side]);
+    return pair;
+}
+int SongParts::splitByTiming(int i,Timing model) {
+    if (!model || !canSplitByTiming(i)) return -1;
+    return keep(i,timedGroups(i,model));
+}
+int SongParts::keep(int i,std::array<Group,2> pair) {
     checkpoint();
-    groups[size_t(i)]=std::move(lo);
-    groups.push_back(std::move(hi));
+    groups[size_t(i)]=std::move(pair[0]);
+    groups.push_back(std::move(pair[1]));
     return size()-1;
 }
 
@@ -276,10 +319,10 @@ float SongParts::priority(int i,float level) const {
     return .45f*level+.55f*(level-r->meanDb)+(named(i) || base<raw.nameCount() ? 3.f : 0.f);
 }
 
-std::optional<stage::Object> SongParts::measure(int i,const Measurements& observations,float coverage) const {
+std::optional<stage::Object> SongParts::measure(int i,const Measurements& observations,float coverage,double seconds) const {
     if (!exists(i)) return {};
     const auto& group=groups[size_t(i)];
-    if (group.pieces.size()==1 && group.pieces.front().bounds==Bounds{}) {
+    if (group.pieces.size()==1 && group.pieces.front().bounds==Bounds{} && !group.pieces.front().timing.model) {
         if (auto* o=observations[size_t(source(i))]) return *o;
         return {};
     }
@@ -293,9 +336,16 @@ std::optional<stage::Object> SongParts::measure(int i,const Measurements& observ
         const auto* o=index<0 ? nullptr : observations[size_t(index)];
         if (!o || !o->bins) continue;
         float accepted=0,all=0;
+        const auto& timing=piece.timing;
+        const float activity=timing.model ? timing.model->activity(seconds) : 0;
         for (auto b:*o->bins) {
             all+=b.power;
             if (b.power<=0 || !piece.bounds.includes(b.hz,b.pan)) continue;
+            if (timing.model) {
+                const float share=timing.model->share(b.hz,activity);
+                b.power*=timing.second ? 1-share : share;
+                if (b.power<=0) continue;
+            }
             bins.push_back(b); accepted+=b.power;
         }
         if (accepted<=0) continue;
@@ -331,13 +381,23 @@ std::optional<stage::Object> SongParts::measure(int i,const Measurements& observ
 }
 
 var SongParts::save() const {
-    auto encode=[](const Layout& layout) {
+    // Store one model per timing split, shared by both children and all
+    // undo states. Legacy layouts remain arrays with five-field pieces.
+    std::vector<Timing> models;
+    auto encode=[&](const Layout& layout) {
         Array<var> rows;
         for (const auto& g:layout) {
             Array<var> parts;
-            for (auto piece:g.pieces) {
+            for (const auto& piece:g.pieces) {
                 const auto& b=piece.bounds;
-                parts.add(var(Array<var>{piece.key,b.low,b.high,b.left,b.right}));
+                Array<var> entry{piece.key,b.low,b.high,b.left,b.right};
+                if (const auto& t=piece.timing; t.model) {
+                    const auto it=std::find(models.begin(),models.end(),t.model);
+                    const int index=int(it-models.begin());
+                    if (it==models.end()) models.push_back(t.model);
+                    entry.add(index); entry.add(t.second);
+                }
+                parts.add(var(entry));
             }
             rows.add(var(Array<var>{g.alias,g.hidden,var(parts)}));
         }
@@ -346,10 +406,55 @@ var SongParts::save() const {
     Array<var> states;
     for (auto& layout:past) states.add(encode(layout));
     states.add(encode(groups));
-    return states;
+    if (models.empty()) return states;
+    Array<var> encoded;
+    for (const auto& model:models) {
+        auto profile=[](const auto& bins) {
+            Array<var> data;
+            for (auto x:bins) data.add(x);
+            return var(data);
+        };
+        encoded.add(var(Array<var>{model->step,profile(model->a),profile(model->b),
+            model->example[0],model->example[1],Base64::toBase64(model->balance.data(),model->balance.size())}));
+    }
+    auto* result=new DynamicObject;
+    result->setProperty("timing",encoded);
+    result->setProperty("states",states);
+    return var(result);
 }
 bool SongParts::restore(const var& saved) {
-    auto* states=saved.getArray();
+    std::vector<Timing> models;
+    if (saved.getDynamicObject()) {
+        const auto* encoded=saved["timing"].getArray();
+        if (!encoded) return false;
+        for (const auto& entry:*encoded) {
+            if (!entry.isArray() || entry.size()!=6 || !entry[5].isString()) return false;
+            auto model=std::make_shared<stage::TimingSplit>();
+            model->step=double(entry[0]);
+            if (!(model->step>0 && model->step<=3600)) return false;
+            for (int side=0;side<2;++side) {
+                const auto& values=entry[1+side];
+                auto& spectrum=side ? model->b : model->a;
+                if (!values.isArray() || values.size()!=int(spectrum.size())) return false;
+                double power=0;
+                for (int k=0;k<values.size();++k) {
+                    const auto x=float(values[k]);
+                    if (!(x>=0 && x<=1.001f)) return false;
+                    spectrum[size_t(k)]=x; power+=x*x;
+                }
+                if (std::abs(power-1)>.01) return false;
+            }
+            MemoryOutputStream data;
+            if (entry[5].toString().length()>161000 || !Base64::convertFromBase64(data,entry[5].toString()) ||
+                data.getDataSize()<2 || data.getDataSize()>120002) return false;
+            auto* first=static_cast<const std::uint8_t*>(data.getData());
+            model->balance.assign(first,first+data.getDataSize());
+            model->example={double(entry[3]),double(entry[4])};
+            for (double t:model->example) if (!(t>=0 && t<model->step*model->balance.size())) return false;
+            models.push_back(model);
+        }
+    }
+    auto* states=saved.getDynamicObject() ? saved["states"].getArray() : saved.getArray();
     if (!states || states->isEmpty() || states->size()>historyLimit+1) return false;
     std::vector<Layout> decoded;
     for (auto& state:*states) {
@@ -361,10 +466,17 @@ bool SongParts::restore(const var& saved) {
             auto& g=layout.emplace_back();
             g.alias=row[0].toString(); g.hidden=bool(row[1]);
             for (const auto& entry:*row[2].getArray()) {
-                if (!entry.isArray() || entry.size()!=5 || !entry[0].isInt()) return false;
+                if (!entry.isArray() || (entry.size()!=5 && entry.size()!=7) || !entry[0].isInt()) return false;
                 Bounds b{float(entry[1]),float(entry[2]),float(entry[3]),float(entry[4])};
                 if (!(b.low>=0 && b.high<=20001 && b.low<b.high && b.left>=-1 && b.right<=2 && b.left<b.right)) return false;
-                g.pieces.push_back({int(entry[0]),b});
+                stage::TimingChoice timing;
+                if (entry.size()==7) {
+                    if (!entry[5].isInt() || !entry[6].isBool()) return false;
+                    const int model=int(entry[5]);
+                    if (model<0 || model>=int(models.size())) return false;
+                    timing={models[size_t(model)],bool(entry[6])};
+                }
+                g.pieces.push_back({int(entry[0]),b,timing});
             }
         }
     }

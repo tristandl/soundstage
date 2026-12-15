@@ -40,7 +40,7 @@ struct PartsPanel::Row final : public Component,public SettableTooltipClient {
         solo.setColour(TextButton::textColourOnId,ink::background);
         solo.setTooltip("Add to the solo group or remove from it.");
         solo.onClick=[this]{panel.action(Action::solo,slot);};
-        jump.setButtonText(stamp(r->sample/rate));
+        jump.setButtonText(stamp(model.exampleTime(i,rate)));
         jump.setName("Jump to "+label);
         jump.setTooltip("Jump to the measured example of "+label);
         jump.onClick=[this]{panel.action(Action::jump,slot);};

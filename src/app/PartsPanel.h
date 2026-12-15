@@ -18,7 +18,7 @@ public:
     void resized() override;
     void paint(juce::Graphics&) override;
     static void splitDialog(juce::Component&,Playback&,const SongParts&,int,
-                            std::function<void(SongParts::Axis,float)>);
+                            std::function<void(SongParts::Axis,float,SongParts::Timing)>);
 private:
     struct Row;
     SongParts& model;

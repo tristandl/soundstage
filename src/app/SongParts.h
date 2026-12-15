@@ -9,7 +9,8 @@
 class SongParts {
 public:
     using Bounds=stage::SpectralSolo::Bounds;
-    struct Piece { int key; Bounds bounds; };
+    using Timing=std::shared_ptr<const stage::TimingSplit>;
+    struct Piece { int key; Bounds bounds; stage::TimingChoice timing{}; };
     struct Group {
         juce::String alias;
         bool hidden=false;
@@ -28,6 +29,7 @@ public:
     bool named(int i) const { return exists(i) && groups[size_t(i)].alias.isNotEmpty(); }
     int source(int i) const;
     const stage::SongRegion* passage(int i) const;
+    double exampleTime(int i,double sampleRate) const;
     juce::String name(int i) const;
     juce::String label(int i) const;
     int duplicate(int i,const juce::String&) const;
@@ -41,6 +43,9 @@ public:
     using Targets=std::array<stage::SpectralSolo::Target,2>;
     Targets previewSplit(int i,Axis,float threshold) const;
     int split(int i,Axis,float threshold);
+    bool canSplitByTiming(int i) const;
+    Targets previewTiming(int i,Timing) const;
+    int splitByTiming(int i,Timing);
     bool canUndo() const { return !past.empty(); }
     bool canRedo() const { return !future.empty(); }
     bool undo();
@@ -53,7 +58,7 @@ public:
     std::optional<stage::Object> example(int i) const;
     // One strongest observation per scan result, before user corrections.
     using Measurements=std::vector<const stage::Object*>;
-    std::optional<stage::Object> measure(int i,const Measurements&,float coverage) const;
+    std::optional<stage::Object> measure(int i,const Measurements&,float coverage,double seconds=-1) const;
     float priority(int i,float level) const;
 
 private:
@@ -64,6 +69,8 @@ private:
     std::vector<Layout> past,future;
     int lookup(int key) const;
     std::array<Group,2> partition(int,Axis,float) const;
+    std::array<Group,2> timedGroups(int i,Timing) const;
+    int keep(int i,std::array<Group,2>);
     void addTo(stage::SpectralSolo::Target&,const Group&) const;
     void checkpoint();
     static constexpr int historyLimit=32;

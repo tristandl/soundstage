@@ -144,3 +144,31 @@ SplitPreview::Pair SplitPreview::render(const SongParts::Targets& targets) const
 bool SplitPreview::Pair::audible() const {
     return std::min(powerA,powerB)>std::max(1.e-11,.00001*(powerA+powerB));
 }
+
+// Stream the recording once, keeping only the selected part's short-time
+// power. The four-second listening loop never limits the training material.
+stage::TimingResult SplitPreview::learn(juce::AudioFormatReader& reader,const Target& target,
+                                        const std::function<bool(int)>& progress) {
+    using Filter=stage::SpectralSolo;
+    constexpr int hop=Filter::hop;
+    const auto n=reader.lengthInSamples;
+    const auto rate=reader.sampleRate;
+    if (n<=0 || rate<=0 || reader.numChannels!=2 || target.masks.empty()) return {};
+    // Limit working memory for very long recordings.
+    const int hops=std::max({1,juce::roundToInt(.03*rate/hop),int(n/(120000LL*hop)+1)});
+    const auto stride=juce::int64(hop)*hops;
+    const double step=stride/rate;
+    Filter filter(rate,target,Filter::Output::stem);
+    Buffer dry(2,hop),wet(2,hop);
+    stage::Contributions bins;
+    std::vector<stage::TimingSplit::Spectrum> frames(size_t(n/stride+2));
+    for (juce::int64 pos=0;pos<n+hop;pos+=hop) {
+        if (pos%(32*hop)==0 && !progress(int(92.*pos/n))) return {};
+        dry.clear();
+        const auto count=int(std::clamp<juce::int64>(n-pos,0,hop));
+        if (count && !reader.read(&dry,0,count,pos,true,true)) return {};
+        filter.process(dry.getReadPointer(0),dry.getReadPointer(1),wet.getWritePointer(0),wet.getWritePointer(1),&bins);
+        if (pos>=hop) stage::TimingSplit::accumulate(frames[size_t((pos-hop+stride/2)/stride)],bins);
+    }
+    return stage::learnTiming(std::move(frames),step,[&]{return !progress(95);});
+}

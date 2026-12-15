@@ -49,8 +49,16 @@ struct SpectralSolo::Impl {
         float pan,spread,leftGain,rightGain;
         Bounds bounds;
     };
-    std::vector<Profile> profiles;
-    Gains gain{},own{},other{};
+    // The two sides of a timing split share one parent spectral selection.
+    // Smooth each selection before applying complementary time-varying
+    // weights, so choosing both returns the original even at onsets.
+    struct Layer {
+        std::shared_ptr<const TimingSplit> model;
+        std::array<std::vector<Profile>,2> profiles;
+        std::array<Gains,2> gain{};
+    };
+    std::vector<Layer> layers;
+    Gains own{},other{},combined{};
     const double rate;
     double origin{};
     std::int64_t inputSamples{};
@@ -65,7 +73,12 @@ struct SpectralSolo::Impl {
         for (const auto& mask:target.masks) {
             const float peak=*std::max_element(mask.shape.begin(),mask.shape.end());
             if (peak<=0) continue;
-            auto& profile=profiles.emplace_back();
+            auto layer=std::find_if(layers.begin(),layers.end(),[&](auto& l){return l.model==mask.timing.model;});
+            if (layer==layers.end()) {
+                layers.emplace_back().model=mask.timing.model;
+                layer=std::prev(layers.end());
+            }
+            auto& profile=layer->profiles[mask.timing.second].emplace_back();
             profile.bounds=mask.bounds;
             profile.notes=mask.notes;
             profile.key=mask.key;
@@ -133,9 +146,7 @@ struct SpectralSolo::Impl {
         if (next!=slices.end()) blend(*next);
         if (next!=slices.begin()) blend(*std::prev(next));
     }
-    void mask(Contributions* selected) {
-        const auto seconds=origin+(inputSamples+hop-size/2)/rate;
-        inputSamples+=hop;
+    void select(std::vector<Profile>& profiles,Gains& gain,double seconds) {
         for (auto& p:profiles) if (p.notes) guide(p,seconds);
         for (int k=1;k<size/2;++k) {
             const auto l=left.spectrum[k],r=right.spectrum[k];
@@ -155,8 +166,29 @@ struct SpectralSolo::Impl {
             // double the output. Keep explicitly excluded bins silent.
             gain[k]=best>0 ? std::lerp(gain[k],best,best>gain[k] ? .92f : .70f) : 0.f;
         }
+    }
+    void mask(Contributions* selected) {
+        const double seconds=origin+(inputSamples+hop-size/2)/rate;
+        inputSamples+=hop;
+        combined.fill(0);
+        for (auto& layer:layers) {
+            for (size_t side=0;side<2;++side)
+                if (!layer.profiles[side].empty()) select(layer.profiles[side],layer.gain[side],seconds);
+            const float activity=layer.model ? layer.model->activity(std::max(0.,seconds)) : 1;
+            for (int k=1;k<size/2;++k) {
+                const auto smooth=[k](const Gains& g) {
+                    return g[k]>0 ? .8f*g[k]+.1f*(g[k-1]+g[k+1]) : 0.f;
+                };
+                float weight=smooth(layer.gain[0]);
+                if (layer.model && (weight>0 || layer.gain[1][k]>0)) {
+                    const float share=layer.model->share(float(k*rate/size),activity);
+                    weight=std::lerp(smooth(layer.gain[1]),weight,share);
+                }
+                combined[k]=std::max(combined[k],weight);
+            }
+        }
         for (int k=1;k<size/2;++k) {
-            const float weight=gain[k]>0 ? .8f*gain[k]+.1f*(gain[k-1]+gain[k+1]) : 0.f;
+            const float weight=combined[k];
             if (selected && weight>0) {
                 const float l=std::abs(left.spectrum[k]),r=std::abs(right.spectrum[k]);
                 const float pan=4/std::numbers::pi_v<float>*std::atan2(r,l)-1;

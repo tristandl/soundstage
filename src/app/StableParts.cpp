@@ -34,7 +34,7 @@ std::vector<stage::Object> StableParts::boxes(const SongParts& map,const std::de
         }
         for (size_t i=0;i<activity.size();++i) {
             if (!map.visible(int(i))) continue;
-            const auto observed=map.measure(int(i),strongest,coverage);
+            const auto observed=map.measure(int(i),strongest,coverage,std::max(0.,first->energySample/rate));
             if (!observed) continue;
             const auto& measured=*observed;
             auto& a=activity[i];

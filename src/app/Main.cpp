@@ -948,7 +948,7 @@ private:
                 if (action==Action::jump) {
                     const auto rate=player.sampleRate();
                     const auto halfHop=std::min(.0075,config.fftSize/(4*rate));
-                    player.seek(map.passage(i)->sample/rate+halfHop-trimMs*.001);
+                    player.seek(map.exampleTime(i,rate)+halfHop-trimMs*.001);
                     panel.reveal(i);
                 }
                 repaint();
@@ -963,9 +963,10 @@ private:
                 break;
             case Action::split:
                 PartsPanel::splitDialog(*this,player,map,i,
-                    [safe=Component::SafePointer<MainView>(this),rev=revision,i](SongParts::Axis axis,float cut) {
+                    [safe=Component::SafePointer<MainView>(this),rev=revision,i](SongParts::Axis axis,float cut,SongParts::Timing pattern) {
                         if (!safe || rev!=safe->revision) return;
-                        int second=safe->stage.songParts.split(i,axis,cut);
+                        auto& parts=safe->stage.songParts;
+                        int second=pattern ? parts.splitByTiming(i,pattern) : parts.split(i,axis,cut);
                         if (second>=0) {
                             safe->stage.monitor.split(i,second);
                             safe->afterEdit(second);

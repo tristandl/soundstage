@@ -28,6 +28,71 @@ void suggestions() {
     check(stereo.clear() && stereo.point>.3f && stereo.point<.6f,"Two sounds on the right should split on the right");
     check(!narrow.suggest(Axis::pan,{.031f,.035f,.04f}).clear(),"Small stereo jitter looked like two parts");
 }
+// Both instruments play at centre. Their partials interleave, and both
+// contain 750 Hz. Only after the opening four seconds do their entries differ.
+void timingSplit() {
+    using Filter=stage::SpectralSolo;
+    constexpr int rate=48000,n=rate*18;
+    TemporaryFile song(".wav");
+    WavAudioFormat wav;
+    AudioBuffer<float> audio(2,n);
+    for (int i=0;i<n;++i) {
+        const double phase=2*std::numbers::pi*i/rate;
+        const int beat=i/rate;
+        const bool first=beat<4 || beat%3!=2,second=beat<4 || beat%3!=1;
+        const double shared=.04*std::sin(phase*750);
+        const auto a=shared+.12*std::sin(phase*234.375)+.10*std::sin(phase*1500);
+        const auto b=shared+.10*std::sin(phase*468.75)+.12*std::sin(phase*3000);
+        const auto v=float((first ? a : 0)+(second ? b : 0));
+        for (int ch=0;ch<2;++ch) audio.setSample(ch,i,v);
+    }
+    {
+        std::unique_ptr<AudioFormatWriter> writer(wav.createWriterFor(song.getFile().createOutputStream().release(),rate,2,32,{},0));
+        check(writer && writer->writeFromAudioSampleBuffer(audio,0,n),"Could not write timing fixture");
+    }
+    auto open=[&]{return std::unique_ptr<AudioFormatReader>(wav.createReaderFor(song.getFile().createInputStream().release(),true));};
+    auto reader=open();
+    stage::SongRegion region;
+    region.shape.fill(1);
+    Filter::Target target(region);
+    check(!SplitPreview::learn(*reader,target,[](int p){return p<5;}).model,"Cancelled training returned a model");
+    auto result=SplitPreview::learn(*reader,target,[](int){return true;});
+    const auto& m=result.model;
+    check(m && m->example[0]>4 && m->example[1]>4,"Missed separate entries outside the loop");
+    check(m->share(750,m->activity(4.5))>.95 && m->share(750,m->activity(5.5))<.05,
+          "Shared frequency did not follow the active sound");
+    SongParts::Targets targets{target,target};
+    for (int side=0;side<2;++side) targets[side].masks[0].timing={m,bool(side)};
+    auto clip=SplitPreview::load(open(),rate,0,target);
+    auto pair=clip->render(targets);
+    auto level=[&](const auto& buffer,double hz) {
+        double sum=0;
+        for (int i=rate;i<3*rate;++i) sum+=buffer->getSample(0,i)*std::sin(2*std::numbers::pi*i*hz/rate);
+        return std::abs(sum)/rate;
+    };
+    for (auto hz:{234.375,1500.}) check(level(pair.a,hz)>.07 && level(pair.b,hz)<.01,"Lost A during overlap");
+    for (auto hz:{468.75,3000.}) check(level(pair.b,hz)>.07 && level(pair.a,hz)<.01,"Lost B during overlap");
+    auto together=targets[0]; together.masks.push_back(targets[1].masks.front());
+    auto seek=SplitPreview::load(open(),44100,3.8,target);
+    auto children=seek->render(targets);
+    auto group=seek->render({together,target});
+    const auto rms=[](const auto& clip,int t){return clip->getRMSLevel(0,t,8192);};
+    check(rms(children.a,20000)>10*rms(children.b,20000) && rms(children.b,65000)>10*rms(children.a,65000),
+          "A seek or sample-rate change moved the timing mask");
+    for (int i=0;i<seek->input.getNumSamples();++i) {
+        const float original=seek->original->getSample(0,i);
+        check(std::abs(original-children.a->getSample(0,i)-children.b->getSample(0,i))<.00002f &&
+              std::abs(original-group.a->getSample(0,i))<.00002f,"Timing solos did not reconstruct their parent");
+    }
+    std::vector<stage::TimingSplit::Spectrum> togetherOnly(400);
+    for (int i=0;i<400;++i) {
+        const float power=.05f+(i%23)/23.f;
+        togetherOnly[i][20]=power; togetherOnly[i][53]=.6f*power;
+        togetherOnly[i][98]=.9f*power; togetherOnly[i][103]=.04f*power;
+    }
+    check(!stage::learnTiming(std::move(togetherOnly),.032,[]{return false;}).model,"Synchronous sounds were forced apart");
+}
+
 void test(int length) {
     using Filter=PartExport::Filter;
     constexpr int rate=44100;
@@ -116,6 +181,6 @@ void test(int length) {
 }
 }
 int main() {
-    try {suggestions(); test(113); test(512*15); test(512*15+39);}
+    try {suggestions(); timingSplit(); test(113); test(512*15); test(512*15+39);}
     catch (const std::exception& e) {std::cerr<<e.what()<<'\n'; return 1;}
 }

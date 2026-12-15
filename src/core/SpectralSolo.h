@@ -1,5 +1,6 @@
 #pragma once
 #include "SongIndex.h"
+#include "TimingSplit.h"
 
 namespace stage {
 // A selected region contributes its recurring spectral shape and measured
@@ -22,6 +23,7 @@ public:
         std::shared_ptr<const NoteTimeline> notes;
         int key{};
         bool pitched{};
+        TimingChoice timing;
     };
     struct Target {
         std::vector<Mask> masks;

@@ -227,6 +227,29 @@ void editSongParts() {
     check(map.hide(left,false) && !map.canRedo(),"Restoring a sound failed");
     check(!map.cuts(right,SongParts::Axis::frequency) && map.split(right,SongParts::Axis::frequency,123)<0,
           "A one-bin example produced an empty child");
+    auto timing=std::make_shared<stage::TimingSplit>();
+    timing->step=.5; timing->example={.5,1.5}; timing->balance={255,255,0,0};
+    timing->a[62]=1; timing->b[66]=1;
+    const auto initial=juce::JSON::toString(map.save());
+    auto trialTiming=map.previewTiming(left,timing);
+    check(trialTiming[0].masks.front().timing.model==timing && trialTiming[1].masks.front().timing.second &&
+          juce::JSON::toString(map.save())==initial,"Timing audition changed saved edits");
+    const int timed=map.splitByTiming(left,timing);
+    check(timed>=0 && !map.canSplitByTiming(timed) && map.exampleTime(timed,1000)==1.5,
+          "Timing children did not have separate listening points");
+    SongParts::Measurements live(size_t(raw.size()),nullptr);
+    live[size_t(map.source(left))]=&a;
+    check(map.measure(left,live,.8,.5) && !map.measure(timed,live,.8,.5) &&
+          !map.measure(left,live,.8,1.5) && map.measure(timed,live,.8,1.5),
+          "Timing activity did not reach the stage");
+    SongParts timedCopy(raw);
+    check(timedCopy.restore(juce::JSON::parse(juce::JSON::toString(map.save()))) &&
+          timedCopy.target(left).masks.front().timing.model->balance==timing->balance &&
+          timedCopy.target(timed).masks.front().timing.second,"Saved timing model missing or reversed");
+    check(timedCopy.merge(timed,left) && timedCopy.canSplitByTiming(left) && timedCopy.target(left).masks.size()==1 &&
+          timedCopy.undo() && timedCopy.visible(timed) && timedCopy.redo() && !timedCopy.visible(timed),
+          "Rejoining a timing split lost its original profile or history");
+    check(map.undo() && map.count()==2,"Timing split should be one undo step");
     const auto original=juce::JSON::toString(map.save());
     const auto trial=map.previewSplit(left,SongParts::Axis::frequency,320);
     check(juce::JSON::toString(map.save())==original && map.count()==2,"Listening changed the layout or undo history");

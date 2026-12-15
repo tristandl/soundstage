@@ -37,6 +37,8 @@ struct SplitPreview {
     static constexpr double seconds=4;
     static std::shared_ptr<SplitPreview> load(std::unique_ptr<juce::AudioFormatReader>,
                                              double deviceRate,double start,const Target&);
+    static stage::TimingResult learn(juce::AudioFormatReader&,const Target&,
+                                     const std::function<bool(int)>& progress);
     Pair render(const SongParts::Targets&) const;
 private:
     Audio solo(const Target&,Profile* hz=nullptr,Profile* stereo=nullptr) const;
