@@ -1,5 +1,6 @@
 #pragma once
 #include "SongSuggestions.h"
+#include <set>
 #include <juce_core/juce_core.h>
 
 class PartNames {
@@ -10,6 +11,7 @@ public:
         bool confirmed{};
     };
     PartNames();
+    void retainRegions(std::set<int> keys);
     void useSong(std::shared_ptr<const stage::SongIndex>);
     const auto& song() const { return index; }
     const auto& findings() const { return suggestions.findings(); }
@@ -48,6 +50,7 @@ private:
     std::vector<Entry> parts;
     std::shared_ptr<const stage::SongIndex> index;
     SongSuggestions suggestions;
+    std::set<int> retained;
     juce::StringArray discovered;
     void resolve();
 };

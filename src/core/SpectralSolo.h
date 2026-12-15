@@ -29,7 +29,10 @@ public:
     };
     static constexpr int hop=512;
     static constexpr int latency=3*hop;
-    SpectralSolo(double sampleRate,const Target&);
+    // Only auditioning gets the listening boost and peak protection.
+    // Stem and remainder are complementary at the source level.
+    enum class Output { audition, stem, remainder };
+    SpectralSolo(double sampleRate,const Target&,Output=Output::audition);
     ~SpectralSolo();
 
     // Each call consumes and emits one stereo hop. Supply zeroes for the

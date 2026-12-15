@@ -47,7 +47,8 @@ struct SpectralSolo::Impl {
     Gains gain{};
     float requestedGain,currentGain,release;
 
-    Impl(double sampleRate,const Target& target) {
+    const Output mode;
+    Impl(double sampleRate,const Target& target,Output choice):mode(choice) {
         requestedGain=currentGain=std::pow(10.f,target.gainDb/20.f);
         release=1.f-std::exp(-1.f/float(sampleRate*.10));
         for (int i=0;i<size;++i)
@@ -99,13 +100,13 @@ struct SpectralSolo::Impl {
         for (int k=1;k<size/2;++k) {
             const float weight=gain[k]>0 ? .8f*gain[k]+.1f*(gain[k-1]+gain[k+1]) : 0.f;
             for (auto* ch : {&left,&right}) {
-                ch->spectrum[k]*=weight;
+                ch->spectrum[k]*=mode==Output::remainder ? 1.f-weight : weight;
                 ch->spectrum[size-k]=std::conj(ch->spectrum[k]);
             }
         }
     }
     void synthesize(Channel& channel,float* output) {
-        channel.spectrum[0]=channel.spectrum[size/2]=0;
+        if (mode!=Output::remainder) channel.spectrum[0]=channel.spectrum[size/2]=0;
         fft.perform(channel.spectrum.data(),work.data(),true);
         auto& sum=channel.overlap;
         // Four shifted squared Hann windows sum to 3/2 at every sample.
@@ -115,7 +116,7 @@ struct SpectralSolo::Impl {
         std::fill(sum.end()-hop,sum.end(),0.f);
     }
 };
-SpectralSolo::SpectralSolo(double rate,const Target& target):impl(std::make_unique<Impl>(rate,target)) {}
+SpectralSolo::SpectralSolo(double rate,const Target& target,Output mode):impl(std::make_unique<Impl>(rate,target,mode)) {}
 SpectralSolo::~SpectralSolo()=default;
 void SpectralSolo::process(const float* left,const float* right,float* outL,float* outR) {
     impl->analyse(impl->left,left);
@@ -123,6 +124,7 @@ void SpectralSolo::process(const float* left,const float* right,float* outL,floa
     impl->mask();
     impl->synthesize(impl->left,outL);
     impl->synthesize(impl->right,outR);
+    if (impl->mode!=Output::audition) return;
     // The selected sound can be very quiet in the master. Use the same gain
     // on both channels and recover slowly after an unexpectedly loud peak.
     for (int i=0;i<hop;++i) {

@@ -5,13 +5,14 @@
 // changes the meter and selection, never the position of a row.
 class PartsPanel final : public juce::Component {
 public:
-    enum class Action { select, jump, solo, rename, merge, split, hide, restore, undo, redo };
+    enum class Action { select, jump, solo, mute, recover, addRegion, exportOne, exportAll, exportMix, saveEdits, loadEdits, rename, merge, split, hide, restore, undo, redo };
     std::function<void(Action,int,int)> onAction;
     explicit PartsPanel(SongParts&);
     ~PartsPanel() override;
     void rebuild(double rate);
-    void update(const std::vector<float>&,int selected,int solo,int progress);
+    void update(const std::vector<float>&,int selected,int progress,const PartMonitor&);
     void reveal(int slot);
+    bool showingAll() const { return all.getToggleState(); }
     void resized() override;
     void paint(juce::Graphics&) override;
     static void splitDialog(juce::Component&,const SongParts&,int,
@@ -22,10 +23,14 @@ private:
     juce::Component content;
     juce::Viewport viewport;
     std::vector<std::unique_ptr<Row>> rows;
-    juce::TextButton undo{"Undo"},redo{"Redo"},hidden{"Hidden"},rename{"Name..."},merge{"Merge..."},split{"Split..."};
-    int current=-1,progress=0;
+    juce::TextButton undo{"Undo"},redo{"Redo"},hidden{"Recover..."},rename{"Name..."},merge{"Merge..."},split{"Split..."};
+    juce::TextButton save{"Save..."},all{"Show all"};
+    int current=-1,progress=0,mutedCount=0;
+    void saveMenu();
     int generation{};
+    double sampleRate{};
     void action(Action,int slot,int other=-1);
     void menu(int slot,juce::Component& anchor);
-    void chooseOther(bool restore,juce::Component& anchor);
+    void chooseOther(juce::Component& anchor);
+    void recoverMenu();
 };

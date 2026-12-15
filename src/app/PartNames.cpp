@@ -10,7 +10,12 @@ PartNames::PartNames() {
     parts.push_back({"Horns"});
 }
 void PartNames::useSong(std::shared_ptr<const stage::SongIndex> song) {
-    index=std::move(song); resolve();
+    retained.clear(); index=std::move(song); resolve();
+}
+void PartNames::retainRegions(std::set<int> keys) {
+    if (keys==retained) return;
+    retained=std::move(keys);
+    resolve();
 }
 void PartNames::resolve() {
     suggestions={}; discovered.clear();
@@ -22,6 +27,9 @@ void PartNames::resolve() {
         prompts.push_back(std::move(prompt));
     }
     suggestions.resolve(*index,prompts);
+    // Keep previously edited scan cells addressable after a prompt change.
+    for (int i=0;i<int(index->regions.size());++i)
+        if (retained.contains(index->regions[size_t(i)].key)) suggestions.includeRegion(i);
     for (int i=nameCount();i<int(findings().size());++i) {
         const auto& r=*passage(i);
         const String side=r.pan<-.15f ? "L" : r.pan>.15f ? "R" : "C";

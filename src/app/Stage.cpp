@@ -151,7 +151,8 @@ void Stage::paint(juce::Graphics& g) {
                 const float power=std::lerp(row[i],row[std::min(i+1,cols-1)],col-i);
                 const float db=10*std::log10(std::max(1e-12f,power)/ref);
                 const float strength=std::clamp(1+db/range,0.f,1.f);
-                field.setPixelAt(x,rows-1-band,juce::Colour(0xff5698c9).withAlpha(.45f*strength*strength));
+                const auto tint=monitor.solos.empty() ? juce::Colour(0xff5698c9) : juce::Colour(0xff6e7880);
+                field.setPixelAt(x,rows-1-band,tint.withAlpha((monitor.solos.empty() ? .45f : .17f)*strength*strength));
             }
         }
         juce::Graphics::ScopedSaveState save(g);
@@ -230,7 +231,12 @@ void Stage::paint(juce::Graphics& g) {
     std::vector<const stage::Object*> order;
     if (!plane || mapping.energyLayer!=2)
         for (auto& o : frame.objects) order.push_back(&o);
-    std::stable_sort(order.begin(),order.end(),[this](auto* a,auto* b){return mappedDepth(*a)>mappedDepth(*b);});
+    std::stable_sort(order.begin(),order.end(),[this](auto* a,auto* b){
+        // Keep audible sources and their labels above dimmed neighbours.
+        const bool dim=monitor.dimmed(a->id-1);
+        if (dim!=monitor.dimmed(b->id-1)) return dim;
+        return mappedDepth(*a)>mappedDepth(*b);
+    });
     // A prism's front and back use the same camera transform as the floor.
     auto atDepth=[&](Point p,float from,float to) {
         const float scale=(1-mapping.perspective*to)/(1-mapping.perspective*from);
@@ -265,13 +271,17 @@ void Stage::paint(juce::Graphics& g) {
         auto bounds=stage::spectralBounds(partPoint(o.pan,o.highHz,z).y,partPoint(o.pan,o.lowHz,z).y,
             pt.y,mapping.customHeight,mapping.height,mapping.minHeight*scale,mapping.maxHeight*scale);
         juce::Rectangle<float> bar(pt.x-bw*.5f,bounds.top,bw,bounds.bottom-bounds.top);
-        if (levelView && !o.releasing) {
+        const bool dim=monitor.dimmed(o.id-1);
+        if (levelView && !o.releasing && !dim) {
             const float peak=*std::max_element(o.spectrum.begin(),o.spectrum.end());
             for (size_t i=0;i<overlap.size();++i)
                 if (stage::bandVisible(o.spectrum[i],peak)) ++overlap[i];
         }
+        float alpha=stage::opacity(o,mapping.opacityFloor,mapping.dynamicRange,mapping.opacityCurve,reference);
+        if (dim) alpha*=.38f;
+        else if (monitor.solos.contains(o.id-1)) alpha=std::max(alpha,.78f*o.presence);
         glyphs.push_back({obj,bar,project(0,20,depth).withX(atDepth(bar.getCentre(),z,depth).x),depth,z,
-                          stage::opacity(o,mapping.opacityFloor,mapping.dynamicRange,mapping.opacityCurve,reference),pt,left.x,right.x,labelFor(o)});
+                          alpha,pt,left.x,right.x,labelFor(o)});
     }
     if (!stableStatus.isEmpty() && (!plane || mapping.energyLayer!=2))
         ink::text(g,stableStatus,{x0,y0,w,h},14,ink::paper,juce::Justification::centred);
@@ -279,6 +289,7 @@ void Stage::paint(juce::Graphics& g) {
         juce::Graphics::ScopedSaveState save(g);
         g.reduceClipRegion(floor);
         for (const auto& glyph : glyphs) {
+            if (glyph.object->guide) continue;
             const auto& bar=glyph.bar;
             const float scale=1-glyph.depth*mapping.perspective;
             const float shadowH=scale*(5.f+8.f*std::sin(pitch));
@@ -290,7 +301,7 @@ void Stage::paint(juce::Graphics& g) {
             g.setColour(juce::Colours::black.withAlpha(.83f*strength));
             g.fillEllipse(footprint);
             if (glyph.object->id==selection) {
-                g.setColour(ink::colour(selection).withAlpha(.68f*strength));
+                g.setColour((monitor.dimmed(selection-1) ? ink::muted : ink::colour(selection)).withAlpha(.68f*strength));
                 g.drawEllipse(footprint,1.2f);
             }
         }
@@ -305,14 +316,16 @@ void Stage::paint(juce::Graphics& g) {
     if (!order.empty()) {
         const auto core=mapping.customHeight ? juce::String("Solid  custom height")
             : "Solid  "+juce::String(juce::roundToInt(coverage*100))+"% energy";
-        const auto key=core+"     Bands  quieter energy"+(levelView ? "" : "     Whiskers  stereo extent");
+        const auto key=std::any_of(order.begin(),order.end(),[](auto* o){return o->guide;})
+            ? core+"     Outline  saved position, no current match" : core+"     Bands  quieter energy"+(levelView ? "" : "     Whiskers  stereo extent");
         ink::text(g,key,{x0,4,w,19},11,ink::muted);
     }
     hits.clear();
     for (const auto& glyph : glyphs) {
         const auto& o=*glyph.object;
         const auto& bar=glyph.bar;
-        auto c=ink::colour(o.id);
+        const bool dim=monitor.dimmed(o.id-1);
+        auto c=dim ? juce::Colour(0xffa2aab0) : ink::colour(o.id);
         if (selection==o.id) {
             if (perspective && mapping.shadowStrength>0) {
                 const float dashes[]{3.f,4.f};
@@ -323,6 +336,15 @@ void Stage::paint(juce::Graphics& g) {
             const auto edge=ink::paper.withAlpha(.65f*o.presence);
             for (const auto x : {bracket.getX(),bracket.getRight()})
                 line({x,bracket.getCentreY()-3},{x,bracket.getCentreY()+3},edge);
+        }
+        if (o.guide) {
+            const auto outline=bar.withSizeKeepingCentre(std::max(bar.getWidth(),12.f),std::max(bar.getHeight(),9.f));
+            juce::Path hit;
+            hit.addRoundedRectangle(outline,2.f);
+            g.setColour(c.withAlpha(dim ? .35f : selection==o.id || monitor.solos.contains(o.id-1) ? .95f : .62f));
+            g.strokePath(hit,juce::PathStrokeType(1.4f));
+            hits.emplace_back(o.id,std::move(hit));
+            continue;
         }
         if (!levelView && glyph.extentRight-glyph.extentLeft>bar.getWidth()+2) {
             const float y=std::clamp(glyph.balance.y,bar.getY(),bar.getBottom());
@@ -345,7 +367,7 @@ void Stage::paint(juce::Graphics& g) {
             Rect stripe(bar.getCentreX()-stripeWidth/2,top+.5f,stripeWidth,std::max(1.f,bottom-top-1));
             g.setColour(c.interpolatedWith(ink::muted,.45f*fog).withAlpha(glyph.alpha*(.34f+.34f*strength)));
             g.fillRect(stripe);
-            if (mapping.frequencyStripe) {
+            if (mapping.frequencyStripe && !dim) {
                 g.setColour(frequencyColour(20.f*std::exp2(i/4.f)).withAlpha(glyph.alpha*.73f));
                 g.fillRect(stripe.withWidth(2.f));
             }
@@ -359,7 +381,7 @@ void Stage::paint(juce::Graphics& g) {
             paintBar(g,bar,c,glyph.alpha,glyph.depth,mapping.haze);
             hit.addRectangle(bar.expanded(3));
         }
-        if (mapping.frequencyStripe)
+        if (mapping.frequencyStripe && !dim)
             frequencyStripe(g,bar.withWidth(std::min(4.f,bar.getWidth()*.35f)),o.lowHz,o.highHz,
                             glyph.alpha);
         // A bright spine marks balance (or the depth coordinate) inside the span.
@@ -401,13 +423,15 @@ void Stage::paint(juce::Graphics& g) {
         else if (match>=0 && labelTracks[size_t(match)]==o.id) name=displayName(glyph.match);
         else if (match<0 && o.trebleSide) name=o.trebleSide<0 ? "L treble" : "R treble";
         else name="#"+juce::String(o.id);
+        if (monitor.solos.contains(o.id-1)) name="S  "+name;
+        if (monitor.mutes.contains(o.id-1)) name="M  "+name;
         const float tw=std::min(w,12.f+7.f*name.length());
         const float x=std::clamp(glyph.balance.x+9,x0,x1-tw);
         for (float shift : {0.f,-21.f,21.f,-42.f,42.f,-63.f,63.f}) {
             Rect box(x,std::clamp(glyph.bar.getY()-16+shift,y0,y1-17),tw,17);
             if (std::any_of(tags.begin(),tags.end(),[&](Rect r){return r.expanded(2).intersects(box);})) continue;
-            const auto tint=ink::colour(o.id);
-            const float alpha=.85f*o.presence;
+            const auto tint=monitor.dimmed(o.id-1) ? ink::muted : ink::colour(o.id);
+            const float alpha=monitor.solos.contains(o.id-1) ? 1.f : o.guide ? .72f : .85f*o.presence;
             const auto anchor=Point(glyph.balance.x,std::clamp(glyph.balance.y,glyph.bar.getY(),glyph.bar.getBottom()));
             line(anchor,box.getConstrainedPoint(anchor),tint.withAlpha(.55f*alpha));
             g.setColour(ink::background.withAlpha(alpha)); g.fillRoundedRectangle(box,3);
@@ -429,13 +453,16 @@ void Stage::paint(juce::Graphics& g) {
             label=displayName(match)+"  "+label;
         if (following.isNotEmpty()) label=following;
         if (mapping.stableParts && mapping.labelMode==1 && match.index>=0) label=songParts.label(match.index);
-        if (held) label+=missing ? "  last seen" : "  fading";
+        if (monitor.solos.contains(pinned->id-1)) label="S  "+label;
+        if (monitor.mutes.contains(pinned->id-1)) label="M  "+label;
+        if (pinned->guide) label+="  position";
+        else if (held) label+=missing ? "  last seen" : "  fading";
         const float tagWidth=std::min(w,16+label.length()*7.f);
         auto tag=juce::Rectangle<float>(std::clamp(anchor.x+12,x0,x1-tagWidth),
                                        std::clamp(anchor.y-27,y0,y1-21),tagWidth,20);
         tags.push_back(tag);
         juce::Path hit; hit.addRectangle(tag); hits.emplace_back(pinned->id,std::move(hit));
-        auto colour=held ? ink::muted : ink::colour(pinned->id);
+        auto colour=held || monitor.dimmed(pinned->id-1) ? ink::muted : ink::colour(pinned->id);
         line(anchor,{std::clamp(anchor.x,tag.getX(),tag.getRight()),tag.getBottom()},colour);
         g.setColour(ink::background); g.fillRoundedRectangle(tag,3);
         g.setColour(colour); g.drawEllipse(anchor.x-3,anchor.y-3,6,6,1);

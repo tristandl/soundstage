@@ -197,6 +197,12 @@ void SongSuggestions::resolve(const stage::SongIndex& index,const std::vector<Pr
         if (results[i].region>=0) matches.push_back(int(i));
 }
 
+void SongSuggestions::includeRegion(int region) {
+    for (const auto& f:results) if (f.region==region) return;
+    matches.push_back(int(results.size()));
+    results.push_back({region,.5f,"Recovered from scan"});
+}
+
 SongSuggestions::Match SongSuggestions::match(const stage::Object& o,const stage::SongIndex& index,std::int64_t sample) const {
     const auto shape=stage::spectralShape(o);
     const auto texture=stage::textureOf(o);

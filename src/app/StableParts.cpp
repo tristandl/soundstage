@@ -9,7 +9,8 @@ void StableParts::reset() {
 }
 
 std::vector<stage::Object> StableParts::boxes(const SongParts& map,const std::deque<stage::Frame>& history,
-    std::int64_t sample,double rate,float holdSeconds,int limit,int selectedPart,float motionSeconds,float coverage) {
+    std::int64_t sample,double rate,float holdSeconds,int limit,int selectedPart,float motionSeconds,float coverage,
+    bool showAll,const PartMonitor& monitor) {
     const auto& parts=map.detections();
     levels.assign(size_t(map.size()),0.f);
     if (!parts.song() || rate<=0 || limit<=0) return {};
@@ -75,7 +76,7 @@ std::vector<stage::Object> StableParts::boxes(const SongParts& map,const std::de
     }
     // Prefer a selected part while audible. Otherwise rank by current level,
     // prominence in the part's own register, and a small continuity bonus.
-    if (int(result.size())>limit) {
+    if (!showAll && int(result.size())>limit) {
         auto priority=[&](const stage::Object& box) {
             if (box.id-1==selectedPart) return 100.f;
             const auto i=size_t(box.id-1);
@@ -87,10 +88,34 @@ std::vector<stage::Object> StableParts::boxes(const SongParts& map,const std::de
             return map.priority(int(i),level)+(a.visible ? 6.f : 0.f);
         };
         std::stable_sort(result.begin(),result.end(),[&](const auto& a,const auto& b){return priority(a)>priority(b);});
-        result.resize(size_t(limit));
+        // Auditioning a sound always keeps it on the stage.
+        result.erase(std::remove_if(result.begin()+limit,result.end(),[&](auto& o){
+            return !monitor.contains(o.id-1);
+        }),result.end());
         std::sort(result.begin(),result.end(),[](const auto& a,const auto& b){return a.id<b.id;});
     }
     for (auto& a:activity) a.visible=false;
-    for (const auto& box:result) activity[size_t(box.id-1)].visible=true;
+    for (auto& box:result) {
+        activity[size_t(box.id-1)].visible=true;
+        if ((showAll || selectedPart==box.id-1 || monitor.contains(box.id-1)) && box.presence<.2f)
+            box.guide=true;
+    }
+    // A spectral mask can still be useful in a gap in object tracking.
+    // Draw its location without inventing activity or feeding the meters.
+    for (int i=0;i<slots;++i) {
+        auto& a=activity[size_t(i)];
+        if (a.visible || (!showAll && !monitor.contains(i) && selectedPart!=i) || !map.visible(i)) continue;
+        if (!a.lastHit && !a.example) a.example=map.example(i).value_or(map.passage(i)->passage);
+        auto& guide=result.emplace_back(a.lastHit ? a.shape : *a.example);
+        guide.id=i+1;
+        guide.guide=true;
+    }
+    for (auto& box:result) if (box.guide) {
+        box.releasing=true;
+        box.presence=1;
+        box.rmsDbfs=box.belowLoudestDb=-120.f;
+        box.displayMeter=stage::MeterLevels{-120.f,-120.f};
+        levels[size_t(box.id-1)]=0;
+    }
     return result;
 }

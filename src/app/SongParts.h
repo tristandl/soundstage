@@ -2,6 +2,7 @@
 #include "PartNames.h"
 #include "../core/SpectralSolo.h"
 #include <unordered_map>
+#include <set>
 
 // Song-specific corrections live above the scan. A slot is a stable box ID.
 // Its pieces refer to scan cells, never to a mutable name or a live track ID.
@@ -16,7 +17,7 @@ public:
     };
     enum class Axis { frequency, pan };
     struct Cut { float low, mid, high; };
-    explicit SongParts(const PartNames& parts):raw(parts) { sync(); }
+    explicit SongParts(PartNames& parts):raw(parts) { sync(); }
     void sync();
     void reset();
     int size() const { return int(groups.size()); }
@@ -32,6 +33,9 @@ public:
     int duplicate(int i,const juce::String&) const;
     bool rename(int i,juce::String);
     bool hide(int i,bool);
+    std::vector<int> owners(int detection) const;
+    int recover(int detection);
+    int addRegion(int region);
     bool merge(int from,int into,juce::String alias={});
     std::optional<Cut> cuts(int i,Axis) const;
     int split(int i,Axis,float threshold);
@@ -43,6 +47,7 @@ public:
     bool restore(const juce::var&);
 
     stage::SpectralSolo::Target target(int i) const;
+    stage::SpectralSolo::Target target(const std::set<int>& slots) const;
     std::optional<stage::Object> example(int i) const;
     // One strongest observation per scan result, before user corrections.
     using Measurements=std::vector<const stage::Object*>;
@@ -51,11 +56,24 @@ public:
 
 private:
     using Layout=std::vector<Group>;
-    const PartNames& raw;
+    PartNames& raw;
     std::unordered_map<int,int> sources;
     Layout groups;
     std::vector<Layout> past,future;
     int lookup(int key) const;
     void checkpoint();
     static constexpr int historyLimit=32;
+};
+
+// Audition state is independent of the inspected row. Solo overrides mute
+// on other rows until the last solo is released.
+struct PartMonitor {
+    std::set<int> solos,mutes;
+    bool contains(int slot) const { return solos.contains(slot) || mutes.contains(slot); }
+    bool dimmed(int slot) const { return solos.empty() ? mutes.contains(slot) : !solos.contains(slot); }
+    bool empty() const { return solos.empty() && mutes.empty(); }
+    void toggle(int slot,bool mute);
+    void merged(int from,int into);
+    void split(int first,int second);
+    void prune(const SongParts&);
 };

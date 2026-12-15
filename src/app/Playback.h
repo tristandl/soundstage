@@ -39,8 +39,10 @@ public:
     bool preparingScene() const { return preparing; }
     double frameAgeMs() const { return sceneAge; }
     void listenToBand(int band,int channel);
-    void listenToPart(const stage::SpectralSolo::Target&);
-    bool soloing() const { return requestedMonitor.load()>=firstSolo; }
+    std::unique_ptr<juce::AudioFormatReader> exportReader() const { return createReader ? createReader() : nullptr; }
+    void listenToPart(const stage::SpectralSolo::Target&,bool mute=false);
+    bool monitoringParts() const { return requestedMonitor.load()>=firstSolo; }
+    bool soloing() const { return monitoringParts() && !mutedMix; }
     double monitorRate() const { return std::min(fileRate,streamRate); }
     void percussionHistory(std::vector<stage::PercussionPoint>&,std::int64_t pictureSample) const;
     double analysisMs() const { return costMs.load(); }
@@ -78,6 +80,7 @@ private:
     std::array<std::shared_ptr<SoloBuffer>,2> solos;
     std::mutex soloMutex;
     int nextSolo{};
+    bool mutedMix{}; // UI thread only
     void prepareSolo(juce::int64 produced);
     void switchMonitor(int mode);
     std::atomic<int> requestedMonitor{};

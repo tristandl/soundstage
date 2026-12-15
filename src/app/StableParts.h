@@ -8,12 +8,14 @@ class StableParts {
 public:
     void reset();
     std::vector<stage::Object> boxes(const SongParts&,const std::deque<stage::Frame>& history,
-        std::int64_t sample,double rate,float holdSeconds,int limit,int selectedPart,float motionSeconds=.32f,float coverage=.8f);
+        std::int64_t sample,double rate,float holdSeconds,int limit,int selectedPart,float motionSeconds=.32f,float coverage=.8f,
+        bool showAll=false,const PartMonitor& monitor={});
     const auto& meters() const { return levels; }
 private:
     struct Activity {
         std::optional<std::int64_t> lastHit;
         stage::Object shape;
+        std::optional<stage::Object> example;
         stage::MeterLevels meter{-120,-120};
         bool visible{};
     };

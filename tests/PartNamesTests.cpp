@@ -63,7 +63,7 @@ void wholeSongSearch(bool mirror) {
         return *found;
     };
     history.push_back({start-480,{}});
-    check(stable.boxes(layout,history,start-480,rate,1.f,6,1).empty(),"An unseen source occupied the stage");
+    check(stable.boxes(layout,history,start-480,rate,1.f,6,-1).empty(),"An unseen source occupied the stage");
     auto hit=shaker->passage; hit.rmsDbfs=-24; hit.belowLoudestDb=-6;
     auto weak=hit; weak.id+=18; weak.rmsDbfs=-47; weak.belowLoudestDb=-29; weak.pan*=.97f;
     const auto active=tick(start,{weak,hit});
@@ -75,7 +75,10 @@ void wholeSongSearch(bool mirror) {
     auto paused=stable.boxes(layout,history,start+6000,rate,1.f,1,1);
     check(paused.front().displayMeter->absoluteDb==gap.displayMeter->absoluteDb,"A paused clock changed the meter");
     history.push_back({start+60000,{}});
-    check(stable.boxes(layout,history,start+60000,rate,1.f,1,1).empty(),"Even a selected instrument should leave after a full gap");
+    check(stable.boxes(layout,history,start+60000,rate,1.f,1,-1).empty(),"A held part should leave after a full gap");
+    const auto guide=stable.boxes(layout,history,start+60000,rate,1.f,1,1);
+    check(guide.size()==1 && guide[0].guide && guide[0].rmsDbfs==-120 && stable.meters()[1]==0,
+          "A pinned sound must remain locatable without claiming a measurement");
     const auto replay=stable.boxes(layout,history,start,rate,1.f,1,1);
     check(replay.front().id==2 && replay.front().rmsDbfs==-24,"Seeking back failed to restore the original state");
     stable.reset(); history.clear(); hit.id+=456;
@@ -136,6 +139,14 @@ void discoveryAndActivity() {
     auto after=stable.boxes(layout,history,115,1000,1,1,-1).front();
     check(after.id==before.id && after.pan<before.pan && after.pan>stronger.pan,
           "The displayed part should move gently toward a changed balance");
+    auto all=stable.boxes(layout,history,2500,1000,1,1,-1,.32f,.8f,true);
+    check(all.size()==12 && std::all_of(all.begin(),all.end(),[](auto& box){return box.guide;}),
+          "Show all must display every reference even with a low cap and no live matches");
+    PartMonitor monitoring;
+    monitoring.toggle(1,false); monitoring.toggle(2,false); monitoring.toggle(3,true);
+    auto locators=stable.boxes(layout,history,2500,1000,1,1,-1,.32f,.8f,false,monitoring);
+    check(locators.size()==3 && std::all_of(locators.begin(),locators.end(),[](auto& box){return box.guide;}),
+          "All solos and mutes should stay visible in tracking gaps");
     parts.useSong({});
     check(parts.size()==1 && parts.foundCount()==0,"Discovered sounds leaked into the next song");
 }
@@ -153,6 +164,26 @@ void sharedLowRegister() {
     parts.useSong(std::make_shared<stage::SongIndex>(scan.finish()));
     check(parts.measuredMatch(attack,0).index==0 && parts.measuredMatch(bass,225).index==1,
           "A short attack inherited the preceding bass note's identity");
+}
+void lowRegisterRecovery() {
+    auto index=std::make_shared<stage::SongIndex>();
+    auto& r=index->regions.emplace_back();
+    r.key=480; r.passage=tone(8,0); r.hz=r.passage.centreHz;
+    r.shape=stage::spectralShape(r.passage);
+    r.texture=stage::Texture::bassNote;
+    PartNames p; p.edit("Unknown"); p.useSong(index);
+    SongParts map(p);
+    check(map.count()==0,"Weak scan region should be optional");
+    const int bass=map.addRegion(0);
+    check(bass>=0 && map.count()==1 && map.target(bass).masks.size()==1 && map.addRegion(0)<0,
+          "Adding an unmatched bass region failed or created a duplicate");
+    check(map.undo() && map.count()==0 && map.redo() && map.count()==1,"Undoing recovery failed");
+    map.rename(bass,"Bass");
+    p.edit("Kick, Snare, Shekere"); map.sync();
+    check(map.name(bass)=="Bass" && map.count()==1,"Changing the search erased a manually recovered bass");
+    PartNames again; again.useSong(index);
+    SongParts saved(again);
+    check(saved.restore(map.save()) && saved.count()==1 && saved.name(bass)=="Bass","Recovery did not survive reloading");
 }
 void intermittentHorns() {
     auto horn=tone(24,-.34f); horn.fundamentalHz=320; horn.highHz=2600; horn.lowHz=320;
@@ -172,7 +203,7 @@ void intermittentHorns() {
     StableParts stable;
     const auto shown=[&](int hop) {
         const auto boxes=stable.boxes(layout,history,hop*15,1000,.5f,10,0);
-        return std::any_of(boxes.begin(),boxes.end(),[](const auto& o){return o.id==1;});
+        return std::any_of(boxes.begin(),boxes.end(),[](const auto& o){return o.id==1 && !o.guide;});
     };
     check(!shown(20) && !shown(70) && shown(100) && !shown(230) && shown(300),
           "A one-frame coincidence or unrelated sound kept the horns on stage between phrases");
@@ -217,8 +248,35 @@ void editSongParts() {
     check(r>=0 && copy.example(r)->pan>-.4f && copy.example(left)->pan<-.4f,"Stereo split ignored bin balance");
     check(copy.merge(r,left) && std::abs(copy.example(left)->rmsDbfs+30)<.01f,
           "Merging the split doubled or lost spectral power");
+    PartMonitor monitor;
+    monitor.toggle(left,false); monitor.toggle(right,false);
+    check(!monitor.dimmed(left) && !monitor.dimmed(right) && monitor.dimmed(42),
+          "Solo should grey every row outside the group");
+    auto combined=copy.target(monitor.solos);
+    check(combined.masks.size()==2,"Selecting a second part discarded the previous solo");
+    monitor.toggle(left,true); monitor.toggle(right,true);
+    check(monitor.dimmed(left) && monitor.dimmed(right) && !monitor.dimmed(42),"Mute greyed the wrong rows");
+    check(monitor.solos.empty() && monitor.mutes.size()==2,"Mutes did not replace solos on the same rows");
+    monitor.toggle(left,false);
+    check(monitor.solos.contains(left) && monitor.mutes.contains(right),"Solo dropped another mute");
+    monitor.merged(left,right);
+    check(monitor.solos.contains(right) && monitor.solos.size()==1 && monitor.mutes.empty(),
+          "Monitor selection failed to follow a merge");
     check(copy.merge(left,right,"Percussion") && copy.count()==1 && copy.label(right)=="Percussion" &&
           copy.target(right).masks.size()==2,"Merged sources lost a mask or a label");
+    auto merged=copy.target(monitor.solos);
+    check(merged.masks.size()==combined.masks.size() && merged.gainDb==combined.gainDb &&
+          merged.masks[0].shape==combined.masks[1].shape && merged.masks[1].pan==combined.masks[0].pan,
+          "A merged solo did not preserve both original profiles");
+    int recovered=copy.recover(map.source(left));
+    check(recovered>=0 && copy.count()==2 && copy.name(right)=="Percussion" && copy.target(right).masks.size()==1 &&
+          copy.target(recovered).masks.size()==1 && copy.undo() && copy.count()==1,
+          "Recover should pull one detection out of a merge without discarding other edits");
+    SongParts splitCopy(raw);
+    check(splitCopy.restore(map.save()),"Could not prepare a split layout");
+    int full=splitCopy.recover(map.source(left));
+    check(full>=0 && splitCopy.count()==2 && splitCopy.target(full).masks.front().bounds==SongParts::Bounds{},
+          "Recovery did not reassemble the original after a split");
     stable.reset();
     boxes=stable.boxes(copy,frames,0,1000,1,6,-1);
     check(boxes.size()==1 && boxes.front().lowHz==292 && boxes.front().highHz==2560 &&
@@ -271,7 +329,7 @@ void namesAndExamples() {
 }
 }
 int main() {
-    try { namesAndExamples(); wholeSongSearch(false); wholeSongSearch(true); discoveryAndActivity(); sharedLowRegister(); intermittentHorns(); editSongParts(); }
+    try { namesAndExamples(); wholeSongSearch(false); wholeSongSearch(true); discoveryAndActivity(); sharedLowRegister(); lowRegisterRecovery(); intermittentHorns(); editSongParts(); }
     catch (const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }
     return 0;
 }

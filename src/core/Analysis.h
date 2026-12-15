@@ -35,6 +35,7 @@ struct Object {
     float lowFraction{}, highFraction{}, lowLoss{}, highLoss{};
     float confidence{}, presence{1.0f};
     bool releasing{};
+    bool guide{}; // Locator from an example or last observation, without a live level
     float rmsDbfs{-120}, belowLoudestDb{-120};
     std::optional<MeterLevels> displayMeter; // ballistics for the bar, separate from the inspector reading
     float fundamentalHz{}, peakShare{};

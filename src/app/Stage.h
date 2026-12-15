@@ -34,6 +34,7 @@ public:
     Mapping mapping;
     PartNames parts;
     SongParts songParts{parts};
+    PartMonitor monitor;
     void namesChanged() { labelTracks.clear(); repaint(); }
     stage::Frame frame;
     float coverage=.80f, sensitivity=50;

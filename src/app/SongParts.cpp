@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
-#include <unordered_set>
 
 using namespace juce;
 
@@ -35,8 +34,9 @@ void SongParts::reset() {
 void SongParts::sync() {
     sources.clear();
     if (!raw.song()) return;
-    std::unordered_set<int> present;
+    std::set<int> present;
     for (const auto& g:groups) for (auto piece:g.pieces) present.insert(piece.key);
+    raw.retainRegions(present);
     const bool fresh=groups.empty();
     if (fresh) groups.resize(size_t(raw.size()));
     for (int i=0;i<raw.size();++i) {
@@ -116,6 +116,45 @@ bool SongParts::hide(int i,bool hidden) {
     groups[size_t(i)].hidden=hidden;
     return true;
 }
+std::vector<int> SongParts::owners(int detection) const {
+    std::vector<int> result;
+    const auto* r=raw.passage(detection);
+    if (!r) return result;
+    for (int i=0;i<size();++i)
+        for (auto piece:groups[size_t(i)].pieces)
+            if (piece.key==r->key) { result.push_back(i); break; }
+    return result;
+}
+int SongParts::addRegion(int region) {
+    if (!raw.song() || region<0 || region>=int(raw.song()->regions.size())) return -1;
+    const int key=raw.song()->regions[size_t(region)].key;
+    if (lookup(key)>=0) return -1;
+    checkpoint();
+    groups.emplace_back().pieces.push_back({key,{}});
+    const int slot=size()-1;
+    sync();
+    return slot;
+}
+int SongParts::recover(int detection) {
+    const auto* r=raw.passage(detection);
+    if (!r) return -1;
+    const auto rows=owners(detection);
+    int slot=-1;
+    checkpoint();
+    for (int i:rows) {
+        auto& group=groups[size_t(i)];
+        std::erase_if(group.pieces,[&](const auto& piece){ return piece.key==r->key; });
+        if (group.pieces.empty()) {
+            group={};
+            if (slot<0) slot=i;
+        }
+    }
+    // Pull only this source out of every split or merge. Preserve all
+    // unrelated labels, edits and hidden states, including the other pieces.
+    if (slot<0) { slot=size(); groups.emplace_back(); }
+    groups[size_t(slot)].pieces.push_back({r->key,{}});
+    return slot;
+}
 bool SongParts::merge(int from,int into,String alias) {
     if (!exists(from) || !exists(into) || from==into) return false;
     checkpoint();
@@ -181,12 +220,37 @@ int SongParts::split(int i,Axis axis,float threshold) {
 }
 
 stage::SpectralSolo::Target SongParts::target(int i) const {
+    return target(std::set<int>{i});
+}
+stage::SpectralSolo::Target SongParts::target(const std::set<int>& slots) const {
     stage::SpectralSolo::Target result;
-    if (!visible(i)) return result;
-    for (auto piece:groups[size_t(i)].pieces)
-        if (auto* r=raw.passage(lookup(piece.key))) result.add(*r,piece.bounds);
+    for (int i:slots) {
+        if (!visible(i)) continue;
+        for (auto piece:groups[size_t(i)].pieces)
+            if (auto* r=raw.passage(lookup(piece.key))) result.add(*r,piece.bounds);
+    }
     return result;
 }
+
+void PartMonitor::toggle(int slot,bool mute) {
+    auto& selection=mute ? mutes : solos;
+    (mute ? solos : mutes).erase(slot);
+    if (!selection.erase(slot)) selection.insert(slot);
+}
+void PartMonitor::merged(int from,int into) {
+    if (solos.erase(from)) solos.insert(into);
+    if (mutes.erase(from)) mutes.insert(into);
+    if (solos.contains(into)) mutes.erase(into);
+}
+void PartMonitor::split(int first,int second) {
+    if (solos.contains(first)) solos.insert(second);
+    if (mutes.contains(first)) mutes.insert(second);
+}
+void PartMonitor::prune(const SongParts& map) {
+    for (auto* slots:{&solos,&mutes})
+        std::erase_if(*slots,[&](int i){return !map.visible(i);});
+}
+
 std::optional<stage::Object> SongParts::example(int i) const {
     const auto* r=passage(i);
     if (!r) return {};

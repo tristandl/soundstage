@@ -17,7 +17,8 @@ struct Playback::SoloBuffer {
     juce::AudioBuffer<float> audio{2,capacity};
     juce::int64 input{};
     std::atomic<juce::int64> ready{};
-    SoloBuffer(double rate,const Filter::Target& t):target(t),filter(rate,target) {
+    SoloBuffer(double rate,const Filter::Target& t,bool mute)
+        :target(t),filter(rate,target,mute ? Filter::Output::remainder : Filter::Output::audition) {
         audio.clear();
     }
     void render(const juce::AudioBuffer<float>& dry,juce::int64 produced,juce::int64 length) {
@@ -136,7 +137,7 @@ void Playback::startAudio(double seconds, bool resume) {
     // fresh overlap history, keeping only the chosen spectral profile.
     for (int i=0;i<2;++i) {
         if (activeMonitor==firstSolo+i)
-            solos[i]=std::make_shared<SoloBuffer>(streamRate,solos[i]->target);
+            solos[i]=std::make_shared<SoloBuffer>(streamRate,solos[i]->target,mutedMix);
         else solos[i].reset();
     }
     monitorGains.fill(0); monitorGains[activeMonitor]=1;
@@ -156,7 +157,7 @@ void Playback::startAudio(double seconds, bool resume) {
         juce::int64 produced = 0;
         juce::AudioBuffer<float> buffer(2,512),filtered(wetChannels,512);
         while (!cancelled.load()) {
-            const bool solo=soloing();
+            const bool solo=monitoringParts();
             if (solo) prepareSolo(produced);
             const auto lead=2048+(solo ? stage::SpectralSolo::latency : 0);
             if (!primed && produced>=std::min<juce::int64>(lead,streamLength)) primed=true;
@@ -207,8 +208,9 @@ void Playback::switchMonitor(int mode) {
         rampLeft=0;
     }
 }
-void Playback::listenToPart(const stage::SpectralSolo::Target& target) {
-    auto buffer=std::make_shared<SoloBuffer>(streamRate,target);
+void Playback::listenToPart(const stage::SpectralSolo::Target& target,bool mute) {
+    auto buffer=std::make_shared<SoloBuffer>(streamRate,target,mute);
+    mutedMix=mute;
     // Only the GUI thread replaces a slot. The reader holds a shared pointer
     // during rendering and the audio callback reads the slot directly.
     const juce::ScopedLock callback(devices.getAudioCallbackLock());
