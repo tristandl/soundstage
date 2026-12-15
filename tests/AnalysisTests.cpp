@@ -352,6 +352,44 @@ void spectralSolo() {
             check(error[i]<.01*power[i],"Solo leaked the other side, shifted the target, or ignored a pan swap");
     }
 }
+void editedSolo() {
+    using Solo=stage::SpectralSolo;
+    stage::SongRegion region;
+    region.shape[28]=region.passage.spectrum[28]=1;
+    region.passage.left=-.6f;
+    region.passage.right=.6f;
+    // Two FFT-aligned notes with opposite pan in one broad scanned object.
+    // The same pair is divided using frequency and stereo boundaries.
+    for (const auto byPan:{false,true}) {
+        Solo::Bounds low,high;
+        if (byPan) low.right=high.left=0;
+        else low.high=high.low=2550;
+        for (int choice=0;choice<3;++choice) {
+            Solo::Target target;
+            if (choice!=1) target.add(region,low);
+            if (choice!=0) target.add(region,high);
+            Solo solo(rate,target);
+            std::array<float,Solo::hop> l{},r{},outL{},outR{};
+            double first=0,second=0;
+            for (int j=0;j<28;++j) {
+                for (int k=0;k<Solo::hop;++k) {
+                    const int n=j*Solo::hop+k;
+                    l[k]=.1f*tone(n,2437.5f)+.055f*tone(n,2625);
+                    r[k]=.055f*tone(n,2437.5f)+.1f*tone(n,2625);
+                }
+                solo.process(l.data(),r.data(),outL.data(),outR.data());
+                if (j<8) continue;
+                for (int k=0;k<Solo::hop;++k) {
+                    const int n=j*Solo::hop+k-Solo::latency;
+                    first+=outL[k]*tone(n,2437.5f);
+                    second+=outR[k]*tone(n,2625);
+                }
+            }
+            check(choice==1 ? std::abs(first)<2 : first>30,"Edited mask failed on the lower left tone");
+            check(choice==0 ? std::abs(second)<2 : second>30,"Edited mask failed on the upper right tone");
+        }
+    }
+}
 void mapping() {
     stage::Object o; o.directPower=.8f; o.reflectedPower=.2f; o.lowLoss=.3f; o.highLoss=.6f;
     o.relativeDb=-18; o.belowLoudestDb=-18; o.rmsDbfs=-28; o.delayedEvidence=.4f;
@@ -368,7 +406,7 @@ void mapping() {
 }
 int main() {
     try {
-        spectralSolo(); spatial(); groupingAndLifetime(); spectralInterval(); harmonicsAndOverlap(); panAndLevelGeometry(); directionalShakerCue(); timing(); visualTiming(); percussionHistory(); quietStereoDetail(); mapping();
+        spectralSolo(); editedSolo(); spatial(); groupingAndLifetime(); spectralInterval(); harmonicsAndOverlap(); panAndLevelGeometry(); directionalShakerCue(); timing(); visualTiming(); percussionHistory(); quietStereoDetail(); mapping();
         std::cout<<"Passed stereo, spectral, level, tracking, silence, timing, lookahead and mapping checks.\n";
     } catch (const std::exception& ex) {std::cerr<<ex.what()<<"\n"; return 1;}
 }

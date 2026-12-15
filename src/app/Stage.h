@@ -1,5 +1,5 @@
 #pragma once
-#include "PartNames.h"
+#include "SongParts.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <functional>
 
@@ -33,6 +33,7 @@ class Stage final : public juce::Component {
 public:
     Mapping mapping;
     PartNames parts;
+    SongParts songParts{parts};
     void namesChanged() { labelTracks.clear(); repaint(); }
     stage::Frame frame;
     float coverage=.80f, sensitivity=50;
@@ -41,8 +42,12 @@ public:
     std::optional<stage::Object> pinned;
     std::function<void(int)> onSelect;
     PartNames::Match labelFor(const stage::Object& o) const {
-        if (mapping.stableParts && o.id>0 && o.id<=parts.size()) return {o.id-1,1,false};
+        if (mapping.stableParts) return songParts.visible(o.id-1) ? PartNames::Match{o.id-1,1,songParts.named(o.id-1)} : PartNames::Match{};
         return parts.match(o,frame.sample);
+    }
+    juce::String displayName(const PartNames::Match& match) const {
+        if (mapping.stableParts) return songParts.label(match.index);
+        return match.confirmed ? parts.name(match.index) : parts.label(match.index);
     }
     juce::String stableStatus;
     void paint(juce::Graphics&) override;

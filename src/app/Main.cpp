@@ -1,4 +1,5 @@
 #include "Playback.h"
+#include "PartsPanel.h"
 #include "PartNameEditor.h"
 #include "PercussionView.h"
 #include "Stage.h"
@@ -261,7 +262,7 @@ public:
         controls.onEditParts=[this]{editPartList();};
         editParts.onClick=controls.onEditParts;
         namePart.onClick=[this]{assignPartName();};
-        namePart.setTooltip("Name this box and use its sound for future suggestions");
+        namePart.setTooltip("Give the selected sound a name");
         addAndMakeVisible(percussionButton); addChildComponent(percussion);
         percussionButton.onClick=[this] {
             const bool show=!percussion.isVisible();
@@ -282,9 +283,22 @@ public:
         addAndMakeVisible(viewport); viewport.setViewedComponent(&controls,false);
         viewport.setScrollOnDragMode(Viewport::ScrollOnDragMode::never);
         viewport.setScrollBarsShown(true,false); viewport.setScrollBarThickness(6);
-        open.onClick=[this]{choose(false,false);}; reference.onClick=[this]{player.reference(); showFindings=false; percussion.fullMix(); clearSelection();};
+        open.onClick=[this]{choose(false,false);}; reference.onClick=[this]{player.reference(); openCorrections({}); showFindings=false; percussion.fullMix(); clearSelection();};
         play.onClick=[this]{player.toggle();}; restart.onClick=[this]{seekOnTimeline(0);};
-        tab.onClick=[this]{settings=!settings; updateTab(); resized(); repaint();};
+        addAndMakeVisible(partsTab); addAndMakeVisible(inspectTab); addAndMakeVisible(panel);
+        for (auto* b:{&partsTab,&inspectTab,&tab}) {
+            b->setColour(TextButton::buttonOnColourId,ink::mint);
+            b->setColour(TextButton::textColourOnId,ink::background);
+        }
+        partsTab.onClick=[this]{
+            if (!stage.mapping.stableParts) controls.selectPositions(1);
+            if (energyOnly()) controls.selectView(int(StageView::perspective));
+            switchSidebar(true,false);
+            panel.reveal(currentId-1);
+        };
+        inspectTab.onClick=[this]{switchSidebar(false,false);};
+        tab.onClick=[this]{switchSidebar(false,true);};
+        panel.onAction=[this](auto a,int slot,int other){editAction(a,slot,other);};
         save.onClick=[this]{choose(true,true);}; recall.onClick=[this]{choose(true,false);};
         reset.onClick=[this]{applyPreset(defaults);};
         selector.onChange=[this]{
@@ -295,7 +309,7 @@ public:
         selector.setName("Inspect object");
         stage.onSelect=[this](int id){
             if (id==surveyBox) return;
-            if (stage.mapping.stableParts) toggleSolo(id);
+            if (stage.mapping.stableParts) { toggleSolo(id); panel.reveal(id-1); }
             else { clearSelection(); currentId=id; manualSelection=true; repaint(); }
         };
         timeline.setScrollWheelEnabled(false);
@@ -320,12 +334,16 @@ public:
         sensitivity.onValueChange=[this]{sceneSettings.sensitivity=float(sensitivity.getValue());};
         defaults=controls.preset();
         updateTab(); setSize(1120,710);
-        if (initial.existsAsFile()) { if (auto error=player.open(initial); error.isNotEmpty()) showError(error); }
+        if (initial.existsAsFile()) loadAudio(initial);
         else player.reference();
         startTimerHz(15);
     }
     ~MainView() override { stopTimer(); setLookAndFeel(nullptr); }
     bool keyPressed(const KeyPress& key) override {
+        if (key.getModifiers().isCommandDown() && key.getKeyCode()=='Z' && stage.mapping.stableParts) {
+            editAction(key.getModifiers().isShiftDown() ? PartsPanel::Action::redo : PartsPanel::Action::undo,-1,-1);
+            return true;
+        }
         if (key.getKeyCode()==KeyPress::spaceKey) {player.toggle(); return true;}
         if (key.getKeyCode()==KeyPress::homeKey) {seekOnTimeline(0); return true;}
         if (key.getModifiers().isCommandDown() && key.getTextCharacter()=='o') {choose(false,false); return true;}
@@ -356,7 +374,13 @@ public:
             plot.removeFromBottom(6);
         }
         stage.setBounds(plot); auto side=sidebar.reduced(14);
-        auto row=side.removeFromTop(29); tab.setBounds(row.removeFromRight(82)); side.removeFromTop(13);
+        auto row=sidebar.reduced(10,14).removeFromTop(29);
+        const auto tabWidth=(row.getWidth()-8)/3;
+        partsTab.setBounds(row.removeFromLeft(tabWidth)); row.removeFromLeft(4);
+        inspectTab.setBounds(row.removeFromLeft(tabWidth)); row.removeFromLeft(4);
+        tab.setBounds(row);
+        panel.setBounds(side.expanded(5,3).withTrimmedTop(39));
+        side.removeFromTop(42);
         auto selectionRow=side.removeFromTop(29);
         namePart.setBounds(selectionRow.removeFromRight(70)); selectionRow.removeFromRight(4);
         selector.setBounds(selectionRow);
@@ -390,13 +414,12 @@ public:
         const String shown(int(stage.frame.objects.size()));
         String count=shown+" / "+String(sceneSettings.objectLimit())+" bars";
         if (stage.mapping.stableParts)
-            count=stage.parts.song() ? shown+" shown / "+String(stage.parts.foundCount())+" found" : String{};
+            count=stage.parts.song() ? shown+" shown / "+String(stage.songParts.count())+" parts" : String{};
         ink::text(g,energyOnly() ? "Energy only" : count,view.toFloat().withHeight(39),13,ink::muted,
                   Justification::centredRight);
         drawPanel(g,sidebar); drawPanel(g,transport);
         auto inside=sidebar.toFloat().reduced(14);
-        ink::text(g,settings?"Controls":"Inspector",inside.removeFromTop(29),17,ink::paper,Justification::centredLeft,true);
-        if (!settings) drawInspector(g,inside.withTrimmedTop(54));
+        if (!settings && !partsOpen) drawInspector(g,inside.withTrimmedTop(83));
         auto top=transport.toFloat().reduced(15,0).removeFromTop(35);
         auto monitor=top.removeFromRight(player.soloing() ? 240.f : 140.f);
         ink::text(g,player.title().isEmpty()?"Open a stereo file":player.title(),top,16,ink::paper,
@@ -433,7 +456,7 @@ private:
         }
         auto* o=selected();
         if (!o) {
-            String message=player.preparingScene() ? "Locating passage..." : focusPart>=0 ? stage.parts.name(focusPart)+" is inactive here"
+            String message=player.preparingScene() ? "Locating passage..." : focusPart>=0 ? (stage.mapping.stableParts ? stage.songParts.name(focusPart) : stage.parts.name(focusPart))+" is inactive here"
                           : manualSelection ? "Selected part is out of view" : "No object at this position";
             ink::text(g,message,area.removeFromTop(30),14,ink::muted);
             return;
@@ -454,10 +477,10 @@ private:
         if (stage.mapping.labelMode==1) {
             const auto guess=stage.labelFor(*o);
             auto rr=area.removeFromTop(std::min(23.f,(sidebar.getHeight()-205.f)/13.f));
-            const bool unnamed=guess.index>=stage.parts.nameCount();
+            const bool unnamed=!guess.confirmed && (stage.mapping.stableParts ? stage.songParts.source(guess.index) : guess.index)>=stage.parts.nameCount();
             ink::text(g,unnamed ? "Sound" : guess.confirmed ? "Part name" : "Instrument guess",rr.removeFromLeft(100),13,ink::muted);
             String name="Uncertain";
-            if (guess.index>=0) name=guess.confirmed ? stage.parts.name(guess.index) : stage.parts.label(guess.index);
+            if (guess.index>=0) name=stage.displayName(guess);
             ink::text(g,name,rr,13,ink::paper,Justification::centredRight);
         }
         row("Stereo balance",pan(o->pan));
@@ -477,9 +500,17 @@ private:
         row("Side energy",String(roundToInt(100*o->sideFraction))+"%");
         row("Track confidence",String(roundToInt(100*o->confidence))+"%");
     }
+    void switchSidebar(bool parts,bool showSettings) {
+        partsOpen=parts; settings=showSettings;
+        updateTab(); resized(); repaint();
+    }
     void updateTab() {
-        tab.setButtonText(settings?"Inspector":"Controls");
-        viewport.setVisible(settings); selector.setVisible(!settings); namePart.setVisible(!settings);
+        const bool inspect=!partsOpen && !settings;
+        partsTab.setToggleState(partsOpen,dontSendNotification);
+        inspectTab.setToggleState(inspect,dontSendNotification);
+        tab.setToggleState(settings,dontSendNotification);
+        panel.setVisible(partsOpen);
+        viewport.setVisible(settings); selector.setVisible(inspect); namePart.setVisible(inspect);
         for (auto* b : {&save,&recall,&reset}) b->setVisible(settings);
     }
     void showSongParts() {
@@ -488,6 +519,28 @@ private:
         if (!song) return;
         PopupMenu menu;
         const auto& parts=stage.parts;
+        if (stage.mapping.stableParts) {
+            const auto& map=stage.songParts;
+            if (manualSelection || focusPart>=0) menu.addItem(map.size()+1,"Stop following");
+            menu.addSectionHeader(String(map.count())+" parts in this song");
+            for (int i=0;i<map.size();++i) if (map.visible(i)) {
+                const auto* r=map.passage(i);
+                menu.addItem(i+1,map.label(i)+"    "+timecode(r->sample/player.sampleRate()),true,currentId==i+1);
+            }
+            bool header=false;
+            for (int i=0;i<parts.nameCount();++i) if (!parts.passage(i)) {
+                if (!header) menu.addSectionHeader("Unmatched search names");
+                header=true;
+                menu.addItem(map.size()+2+i,parts.name(i)+"    "+parts.findings()[size_t(i)].status,false);
+            }
+            menu.showMenuAsync(PopupMenu::Options().withTargetComponent(&findPart),
+                [safe=Component::SafePointer<MainView>(this),rev=revision](int id) {
+                    if (!safe || id<=0 || rev!=safe->revision) return;
+                    if (id>safe->stage.songParts.size()) { safe->clearSelection(); return; }
+                    safe->editAction(PartsPanel::Action::jump,id-1,-1);
+                });
+            return;
+        }
         if (focusPart>=0) menu.addItem(parts.size()+1,"Stop following");
         const int extra=parts.size()-parts.nameCount();
         const int named=parts.foundCount()-extra;
@@ -575,7 +628,10 @@ private:
         const auto previousCount=stage.frame.objects.size();
         const int previousSelection=stage.selection;
         player.pollDevice(); stage.sensitivity=sceneSettings.sensitivity; stage.frame=player.scene(sceneSettings,trimMs);
-        if (lastMapping.stableParts!=stage.mapping.stableParts) { clearSelection(); stable.reset(); }
+        if (lastMapping.stableParts!=stage.mapping.stableParts) {
+            clearSelection(); stable.reset();
+            if (!settings) switchSidebar(stage.mapping.stableParts,false);
+        }
         if (trackGeneration!=player.trackGeneration()) {
             stable.reset();
             trackGeneration=player.trackGeneration();
@@ -583,7 +639,7 @@ private:
         }
         auto index=player.songIndex();
         if (index!=stage.parts.song()) {
-            clearSelection(); stable.reset(); stage.parts.useSong(index); stage.namesChanged(); repaint();
+            clearSelection(); stable.reset(); stage.parts.useSong(index); refreshParts();
         }
         const int percent=player.scanProgress();
         findPart.setEnabled(percent<0 || bool(index));
@@ -596,11 +652,11 @@ private:
         stage.stableStatus.clear();
         if (stage.mapping.stableParts) {
             const int preferred=focusPart>=0 ? focusPart : manualSelection ? currentId-1 : -1;
-            const int found=stage.parts.foundCount();
-            stage.frame.objects=stable.boxes(stage.parts,player.measurements(),stage.frame.sample,
-                player.sampleRate(),sceneSettings.holdSeconds,sceneSettings.partLimit(found),preferred,sceneSettings.motionSeconds);
+            const int found=stage.songParts.count();
+            stage.frame.objects=stable.boxes(stage.songParts,player.measurements(),stage.frame.sample,
+                player.sampleRate(),sceneSettings.holdSeconds,sceneSettings.partLimit(found),preferred,sceneSettings.motionSeconds,config.coverage);
             if (!index) stage.stableStatus=percent<0 ? "Part scan unavailable" : "Scanning for recurring parts...";
-            else if (!found) stage.stableStatus="No clear matches. Edit parts or choose Live tracking.";
+            else if (!found) stage.stableStatus=stage.parts.foundCount() ? "All parts hidden" : "No clear matches. Edit the search list or choose Live tracking.";
             else if (player.preparingScene()) stage.stableStatus="Locating passage...";
             else if (stage.frame.objects.empty()) stage.stableStatus="No parts active here";
             if (focusPart>=0) currentId=focusPart+1;
@@ -617,7 +673,8 @@ private:
             if (const auto* part=selected()) stage.pinned=*part;
         } else stage.pinned.reset();
         stage.selection=currentId; selector.setEnabled(!energyOnly());
-        namePart.setEnabled(!energyOnly() && (selected()!=nullptr || stage.pinned.has_value()));
+        namePart.setEnabled(!energyOnly() && (stage.mapping.stableParts ? stage.songParts.visible(currentId-1)
+                                                                        : selected()!=nullptr || stage.pinned.has_value()));
         if (!selector.isPopupActive()) {
             std::vector<int> ids;
             for (auto& o : stage.frame.objects) ids.push_back(o.id);
@@ -628,8 +685,8 @@ private:
                 listed=ids; selector.clear(dontSendNotification);
                 selector.addItem("Auto-select",autoSelect);
                 for (int id : ids) {
-                    if (stage.mapping.stableParts && id>0 && id<=stage.parts.size()) {
-                        selector.addItem(stage.parts.label(id-1)+(selectionMissing && id==currentId ? " (inactive)" : ""),id);
+                    if (stage.mapping.stableParts && id>0 && id<=stage.songParts.size()) {
+                        selector.addItem(stage.songParts.label(id-1)+(selectionMissing && id==currentId ? " (inactive)" : ""),id);
                         continue;
                     }
                     auto label=stage.parts.assignedName(id);
@@ -650,7 +707,8 @@ private:
             solo.setButtonText(player.soloing() ? "Full mix" : "Solo part");
             repaint();
         }
-        solo.setEnabled(player.soloing() || (canSolo && stage.parts.passage(currentId-1)));
+        solo.setEnabled(player.soloing() || (canSolo && stage.songParts.visible(currentId-1)));
+        if (partsOpen) panel.update(stable.meters(),currentId-1,player.soloing() ? currentId-1 : -1,percent);
         play.setButtonText(player.playing()?"Pause":"Play");
         play.setEnabled(player.duration()>0 && player.deviceError().isEmpty());
         if (!dragging && player.duration()>0) timeline.setValue(player.position()/player.duration(),dontSendNotification);
@@ -668,13 +726,135 @@ private:
         lastTitle=player.title(); lastDeviceError=player.deviceError();
         lastLookahead=config.lookaheadMs; lastFft=config.fftSize;
     }
+    void refreshParts() {
+        ++revision;
+        stable.reset(); listed.clear();
+        stage.songParts.sync();
+        stage.frame.objects.clear(); stage.pinned.reset();
+        panel.rebuild(player.sampleRate());
+        stage.namesChanged(); repaint();
+    }
+    void openCorrections(const File& file) {
+        stage.parts.useSong({});
+        stage.songParts.reset();
+        correctionFile=File{};
+        if (file.existsAsFile()) {
+            // Keep the recording untouched. A replacement at the same path
+            // gets a fresh layout, even when the title stays the same.
+            const auto key=file.getFullPathName()+"|"+String(file.getSize())+"|"+String(file.getLastModificationTime().toMilliseconds());
+            auto folder=File::getSpecialLocation(File::userApplicationDataDirectory);
+           #if JUCE_MAC
+            folder=folder.getChildFile("Application Support");
+           #endif
+            correctionFile=folder.getChildFile("Soundstage").getChildFile("Parts")
+                .getChildFile(String::toHexString(key.hashCode64())+".json");
+            if (correctionFile.existsAsFile()) {
+                auto data=JSON::parse(correctionFile);
+                if (!stage.songParts.restore(data["groups"]) || !stage.parts.restore(data["search"],{}))
+                    showError("Could not read the saved parts for this song.");
+            }
+        }
+        controls.updatePartCount();
+        refreshParts();
+    }
+    void saveCorrections() {
+        if (correctionFile==File{}) return;
+        auto* data=new DynamicObject;
+        var state(data);
+        data->setProperty("search",stage.parts.save());
+        data->setProperty("groups",stage.songParts.save());
+        if (correctionFile.getParentDirectory().createDirectory().failed() ||
+            !correctionFile.replaceWithText(JSON::toString(state,true)))
+            showError("The edits are active, but could not be saved for the next session.");
+    }
+    void afterEdit(int slot) {
+        const bool listening=player.soloing();
+        clearSelection();
+        refreshParts();
+        if (stage.songParts.visible(slot)) {
+            currentId=slot+1; manualSelection=true;
+            if (listening) toggleSolo(currentId);
+            panel.reveal(slot);
+        }
+        saveCorrections();
+    }
+    void renameSlot(int i) {
+        if (!stage.songParts.visible(i)) return;
+        PartNameEditor::open(*this,stage.parts,i+1,stage.songParts.name(i),
+            [safe=Component::SafePointer<MainView>(this),i,rev=revision](String name) {
+                if (!safe || rev!=safe->revision) return;
+                auto& map=safe->stage.songParts;
+                const int other=map.duplicate(i,name);
+                if (other<0) {
+                    if (map.rename(i,name)) safe->afterEdit(i);
+                    return;
+                }
+                auto options=MessageBoxOptions().withTitle("Merge these parts?")
+                    .withMessage("Another part is called "+name+". Merge their boxes and solo masks, or keep two separate parts with that name.")
+                    .withButton("Merge").withButton("Keep separate").withButton("Cancel");
+                AlertWindow::showAsync(options,[safe,rev,i,other,name](int choice) {
+                    if (!safe || rev!=safe->revision) return;
+                    auto& layout=safe->stage.songParts;
+                    if (choice==1 && layout.merge(i,other,name)) safe->afterEdit(other);
+                    if (choice==2 && layout.rename(i,name)) safe->afterEdit(i);
+                });
+            },true);
+    }
+    void editAction(PartsPanel::Action action,int i,int other) {
+        using Action=PartsPanel::Action;
+        auto& map=stage.songParts;
+        if (!stage.mapping.stableParts) return;
+        if (action==Action::undo || action==Action::redo) {
+            if (action==Action::undo ? map.undo() : map.redo()) afterEdit(-1);
+            return;
+        }
+        if (action==Action::restore) {
+            if (map.hide(other,false)) afterEdit(other);
+            return;
+        }
+        if (!map.visible(i)) return;
+        if (energyOnly()) controls.selectView(int(StageView::perspective));
+        switch (action) {
+            case Action::solo: toggleSolo(i+1); break;
+            case Action::select:
+            case Action::jump: {
+                if (player.soloing() && currentId!=i+1) toggleSolo(i+1);
+                focusPart=-1; stage.following.clear();
+                manualSelection=true; currentId=i+1;
+                if (action==Action::jump) {
+                    const auto rate=player.sampleRate();
+                    const auto halfHop=std::min(.0075,config.fftSize/(4*rate));
+                    player.seek(map.passage(i)->sample/rate+halfHop-trimMs*.001);
+                    panel.reveal(i);
+                }
+                repaint();
+                break;
+            }
+            case Action::rename: renameSlot(i); break;
+            case Action::hide:
+                if (map.hide(i,true)) afterEdit(currentId-1);
+                break;
+            case Action::merge:
+                if (map.merge(i,other)) afterEdit(other);
+                break;
+            case Action::split:
+                PartsPanel::splitDialog(*this,map,i,
+                    [safe=Component::SafePointer<MainView>(this),rev=revision,i](SongParts::Axis axis,float cut) {
+                        if (!safe || rev!=safe->revision) return;
+                        int second=safe->stage.songParts.split(i,axis,cut);
+                        if (second>=0) safe->afterEdit(second);
+                    });
+                break;
+            default: break;
+        }
+    }
     void namesChanged() {
         stable.reset();
         if (focusPart>=0 || stage.mapping.stableParts) clearSelection();
         listed.clear();
         controls.updatePartCount();
-        stage.namesChanged();
-        repaint();
+        refreshParts();
+        if (stage.mapping.stableParts || stage.songParts.canUndo()) saveCorrections();
     }
     void editPartList() {
         PartNameEditor::open(*this,stage.parts,0,{},[safe=Component::SafePointer<MainView>(this)](String text) {
@@ -682,6 +862,7 @@ private:
         });
     }
     void assignPartName() {
+        if (stage.mapping.stableParts) {renameSlot(currentId-1); return;}
         const auto* part=selected();
         if (!part && stage.pinned && stage.pinned->id==currentId) part=&*stage.pinned;
         if (!part) return;
@@ -709,15 +890,15 @@ private:
     void toggleSolo(int id) {
         if (player.soloing() && currentId==id) {
             percussion.fullMix();
-        } else if (const auto* region=stage.parts.passage(id-1)) {
+        } else if (stage.songParts.visible(id-1)) {
             if (!player.soloing()) percussion.fullMix();
             focusPart=-1;
             stage.following.clear();
             stage.pinned.reset();
             currentId=id;
             manualSelection=true;
-            soloName=stage.parts.name(id-1);
-            const stage::SpectralSolo::Target target(*region);
+            soloName=stage.songParts.name(id-1);
+            const auto target=stage.songParts.target(id-1);
             if (target.gainDb) soloName+="  +"+String(target.gainDb)+" dB";
             player.listenToPart(target);
         }
@@ -729,7 +910,7 @@ private:
     }
     void loadAudio(const File& file) {
         auto error=player.open(file);
-        if (error.isNotEmpty()) showError(error); else { showFindings=false; percussion.fullMix(); clearSelection(); }
+        if (error.isNotEmpty()) showError(error); else { openCorrections(file); showFindings=false; percussion.fullMix(); clearSelection(); }
     }
     void choose(bool preset,bool write) {
         chooser=std::make_unique<FileChooser>(write?"Save experimental preset":preset?"Open experimental preset":"Open stereo audio",
@@ -749,8 +930,13 @@ private:
     Playback player;
     Stage stage;
     StableParts stable;
+    PartsPanel panel{stage.songParts};
+    TextButton partsTab{"Parts"},inspectTab{"Inspector"};
+    bool partsOpen=true;
+    File correctionFile;
+    uint64_t revision=0;
     PercussionView percussion{player};
-    TextButton findPart{"Scanning..."},editParts{"Edit parts..."},namePart{"Name..."};
+    TextButton findPart{"Scanning..."},editParts{"Search list..."},namePart{"Name..."};
     TextButton percussionButton{"Find percussion"};
     TextButton solo{"Solo part"};
     String soloName;

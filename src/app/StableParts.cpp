@@ -5,20 +5,23 @@
 
 void StableParts::reset() {
     previous.reset();
-    activity.clear();
+    activity.clear(); levels.clear();
 }
 
-std::vector<stage::Object> StableParts::boxes(const PartNames& parts,const std::deque<stage::Frame>& history,
-    std::int64_t sample,double rate,float holdSeconds,int limit,int selectedPart,float motionSeconds) {
+std::vector<stage::Object> StableParts::boxes(const SongParts& map,const std::deque<stage::Frame>& history,
+    std::int64_t sample,double rate,float holdSeconds,int limit,int selectedPart,float motionSeconds,float coverage) {
+    const auto& parts=map.detections();
+    levels.assign(size_t(map.size()),0.f);
     if (!parts.song() || rate<=0 || limit<=0) return {};
+    const int slots=map.size();
     const auto horizon=std::max<std::int64_t>(1,std::llround(holdSeconds*rate));
-    if (!previous || sample<*previous || sample-*previous>horizon || int(activity.size())!=parts.size()) {
-        activity.assign(size_t(parts.size()),{});
+    if (!previous || sample<*previous || sample-*previous>horizon || int(activity.size())!=slots) {
+        activity.assign(size_t(slots),{});
         previous=sample-horizon-1;
     }
     auto first=std::upper_bound(history.begin(),history.end(),*previous,
         [](auto t,const auto& frame){return t<frame.sample;});
-    std::vector<const stage::Object*> strongest(activity.size());
+    std::vector<const stage::Object*> strongest(size_t(parts.size()),nullptr);
     for (;first!=history.end() && first->sample<=sample;++first) {
         std::fill(strongest.begin(),strongest.end(),nullptr);
         for (const auto& o:first->objects) {
@@ -28,9 +31,11 @@ std::vector<stage::Object> StableParts::boxes(const PartNames& parts,const std::
             auto& best=strongest[size_t(i)];
             if (!best || o.rmsDbfs>best->rmsDbfs) best=&o;
         }
-        for (size_t i=0;i<strongest.size();++i) {
-            if (!strongest[i]) continue;
-            const auto& measured=*strongest[i];
+        for (size_t i=0;i<activity.size();++i) {
+            if (!map.visible(int(i))) continue;
+            const auto observed=map.measure(int(i),strongest,coverage);
+            if (!observed) continue;
+            const auto& measured=*observed;
             auto& a=activity[i];
             const auto elapsed=a.lastHit ? first->sample-*a.lastHit : horizon;
             const float dt=float(elapsed/rate);
@@ -64,6 +69,8 @@ std::vector<stage::Object> StableParts::boxes(const PartNames& parts,const std::
             box.presence=1-fade*fade*(3-2*fade);
         }
         box.displayMeter=stage::MeterLevels{a.meter.absoluteDb-42.f*fraction,a.meter.relativeDb-42.f*fraction};
+        // The parts list includes quiet candidates outside the stage limit.
+        levels[i]=(.14f+.86f*stage::levelFraction(box,50.f))*box.presence;
         result.push_back(box);
     }
     // Prefer a selected part while audible. Otherwise rank by current level,
@@ -77,8 +84,7 @@ std::vector<stage::Object> StableParts::boxes(const PartNames& parts,const std::
             // even as its meter releases between beats.
             const float gap=float(sample-*a.lastHit)/float(horizon);
             const float level=a.meter.absoluteDb-42.f*std::max(0.f,gap-.16f);
-            const float local=level-parts.passage(int(i))->meanDb;
-            return .45f*level+.55f*local+(a.visible ? 6.f : 0.f)+(int(i)<parts.nameCount() ? 3.f : 0.f);
+            return map.priority(int(i),level)+(a.visible ? 6.f : 0.f);
         };
         std::stable_sort(result.begin(),result.end(),[&](const auto& a,const auto& b){return priority(a)>priority(b);});
         result.resize(size_t(limit));

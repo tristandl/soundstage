@@ -46,12 +46,13 @@ void wholeSongSearch(bool mirror) {
     check(p.passage(0) && !p.passage(3),"The scan should recognise bass and leave an arbitrary name open");
     // The display consumes timestamped raw observations; the tracker is free to
     // renumber, split or lose the source without moving the instrument's box.
+    SongParts layout(p);
     StableParts stable;
     std::deque<stage::Frame> history;
     const auto start=shaker->sample;
     const auto tick=[&](std::int64_t t,const std::vector<stage::Object>& observations,int limit=6) {
         history.push_back({t,observations});
-        auto boxes=stable.boxes(p,history,t,rate,1.0f,limit,1);
+        auto boxes=stable.boxes(layout,history,t,rate,1.0f,limit,1);
         auto found=std::find_if(boxes.begin(),boxes.end(),[](const auto& o){return o.id==2;});
         check(found!=boxes.end() && int(boxes.size())<=limit,"The shaker lost its reserved slot");
         check(std::count_if(boxes.begin(),boxes.end(),[](const auto& o){return o.id==2;})==1,
@@ -62,7 +63,7 @@ void wholeSongSearch(bool mirror) {
         return *found;
     };
     history.push_back({start-480,{}});
-    check(stable.boxes(p,history,start-480,rate,1.f,6,1).empty(),"An unseen source occupied the stage");
+    check(stable.boxes(layout,history,start-480,rate,1.f,6,1).empty(),"An unseen source occupied the stage");
     auto hit=shaker->passage; hit.rmsDbfs=-24; hit.belowLoudestDb=-6;
     auto weak=hit; weak.id+=18; weak.rmsDbfs=-47; weak.belowLoudestDb=-29; weak.pan*=.97f;
     const auto active=tick(start,{weak,hit});
@@ -71,11 +72,11 @@ void wholeSongSearch(bool mirror) {
     const auto gap=tick(start+6000,{elsewhere},1);
     check(gap.releasing && gap.rmsDbfs==-120 && gap.displayMeter->absoluteDb<active.displayMeter->absoluteDb,
           "A gap between hits should release the meter without claiming a current measurement");
-    auto paused=stable.boxes(p,history,start+6000,rate,1.f,1,1);
+    auto paused=stable.boxes(layout,history,start+6000,rate,1.f,1,1);
     check(paused.front().displayMeter->absoluteDb==gap.displayMeter->absoluteDb,"A paused clock changed the meter");
     history.push_back({start+60000,{}});
-    check(stable.boxes(p,history,start+60000,rate,1.f,1,1).empty(),"Even a selected instrument should leave after a full gap");
-    const auto replay=stable.boxes(p,history,start,rate,1.f,1,1);
+    check(stable.boxes(layout,history,start+60000,rate,1.f,1,1).empty(),"Even a selected instrument should leave after a full gap");
+    const auto replay=stable.boxes(layout,history,start,rate,1.f,1,1);
     check(replay.front().id==2 && replay.front().rmsDbfs==-24,"Seeking back failed to restore the original state");
     stable.reset(); history.clear(); hit.id+=456;
     check(!tick(start,{hit}).releasing,"Replaying a renumbered hit failed to reactivate its original position");
@@ -118,18 +119,21 @@ void discoveryAndActivity() {
     stage::SceneSettings settings;
     check(settings.partLimit(parts.foundCount())==10,"Expected ten slots by default");
     settings.sensitivity=100;
+    SongParts layout(parts);
     StableParts stable;
     std::deque<stage::Frame> history{{0,sounds}};
-    auto boxes=stable.boxes(parts,history,0,1000,1,settings.partLimit(parts.foundCount()),-1);
+    auto boxes=stable.boxes(layout,history,0,1000,1,settings.partLimit(parts.foundCount()),-1);
     check(boxes.size()==12,"High sensitivity should show all independent sources");
     auto stronger=sounds.back(); stronger.rmsDbfs=-18; stronger.belowLoudestDb=0;
     history.push_back({100,{stronger}});
-    auto scarce=stable.boxes(parts,history,100,1000,1,1,-1);
+    auto scarce=stable.boxes(layout,history,100,1000,1,1,-1);
     check(scarce.size()==1 && scarce[0].rmsDbfs==-18,"A quiet earlier list entry took the active part's slot");
+    check(std::count_if(stable.meters().begin(),stable.meters().end(),[](float x){return x>0;})==12,
+          "Lowering sensitivity hid parts from the list meters");
     auto before=scarce.front();
     stronger.pan-=.1f;
     history.push_back({115,{stronger}});
-    auto after=stable.boxes(parts,history,115,1000,1,1,-1).front();
+    auto after=stable.boxes(layout,history,115,1000,1,1,-1).front();
     check(after.id==before.id && after.pan<before.pan && after.pan>stronger.pan,
           "The displayed part should move gently toward a changed balance");
     parts.useSong({});
@@ -164,13 +168,68 @@ void intermittentHorns() {
     PartNames parts; parts.edit("Brass");
     parts.useSong(std::make_shared<stage::SongIndex>(scan.finish()));
     check(parts.passage(0),"Resolved bright partials did not suggest a horn passage");
+    SongParts layout(parts);
     StableParts stable;
     const auto shown=[&](int hop) {
-        const auto boxes=stable.boxes(parts,history,hop*15,1000,.5f,10,0);
+        const auto boxes=stable.boxes(layout,history,hop*15,1000,.5f,10,0);
         return std::any_of(boxes.begin(),boxes.end(),[](const auto& o){return o.id==1;});
     };
     check(!shown(20) && !shown(70) && shown(100) && !shown(230) && shown(300),
           "A one-frame coincidence or unrelated sound kept the horns on stage between phrases");
+}
+void editSongParts() {
+    auto a=tone(16,-.4f),b=tone(28,.55f);
+    a.bins=std::make_shared<stage::Contributions>(stage::Contributions{{292,-.61f,.0005f},{343,-.19f,.0005f}});
+    b.bins=std::make_shared<stage::Contributions>(stage::Contributions{{2560,.55f,.001f}});
+    stage::SongSurvey survey(.015);
+    for (int i=0;i<220;++i) survey.observe({i*15,{a,b},i*15});
+    PartNames raw; raw.edit("Unknown");
+    raw.useSong(std::make_shared<stage::SongIndex>(survey.finish()));
+    SongParts map(raw);
+    check(map.count()==2,"Expected two selectable discoveries");
+    int left=map.passage(1)->pan<0 ? 1 : 2,right=3-left;
+    check(map.rename(left,"Congas") && map.label(left)=="Congas" && map.duplicate(right," congas ")==left,
+          "Custom labels must stay distinct from search terms");
+    check(raw.names().size()==1 && raw.names()[0]=="Unknown","A correction changed the analyser's search list");
+    check(map.hide(left,true) && map.count()==1 && map.target(left).masks.empty(),"Hidden part is still audible");
+    check(map.undo() && map.visible(left) && map.redo() && !map.visible(left),"Undo or redo failed");
+    check(map.hide(left,false) && !map.canRedo(),"Restoring a sound failed");
+    check(!map.cuts(right,SongParts::Axis::frequency) && map.split(right,SongParts::Axis::frequency,123)<0,
+          "A one-bin example produced an empty child");
+    const int second=map.split(left,SongParts::Axis::frequency,320);
+    check(second>=0 && map.count()==3 && map.target(second).masks[0].bounds.low==320,
+          "Frequency edit did not reach the solo mask");
+    auto lo=map.example(left),hi=map.example(second);
+    check(lo && hi && lo->highHz==292 && hi->lowHz==343 && lo->pan<hi->pan &&
+          std::abs(lo->rmsDbfs-(-33.01f))<.02f,"Split ignored the measured energy or stereo position");
+    std::deque<stage::Frame> frames{{0,{a,b}}};
+    StableParts stable;
+    auto boxes=stable.boxes(map,frames,0,1000,1,6,-1);
+    check(boxes.size()==3,"Both sides of a simultaneous split should appear");
+    auto restored=map.save();
+    SongParts copy(raw);
+    check(copy.restore(juce::JSON::parse(juce::JSON::toString(restored))) && copy.count()==3 &&
+          copy.name(second)==map.name(second) && copy.example(second)->pan==hi->pan,
+          "Saved corrections did not survive a fresh session");
+    check(copy.undo() && copy.name(left)=="Congas" && copy.count()==2,
+          "The original identity disappeared when undoing a saved split");
+    int r=copy.split(left,SongParts::Axis::pan,-.4f);
+    check(r>=0 && copy.example(r)->pan>-.4f && copy.example(left)->pan<-.4f,"Stereo split ignored bin balance");
+    check(copy.merge(r,left) && std::abs(copy.example(left)->rmsDbfs+30)<.01f,
+          "Merging the split doubled or lost spectral power");
+    check(copy.merge(left,right,"Percussion") && copy.count()==1 && copy.label(right)=="Percussion" &&
+          copy.target(right).masks.size()==2,"Merged sources lost a mask or a label");
+    stable.reset();
+    boxes=stable.boxes(copy,frames,0,1000,1,6,-1);
+    check(boxes.size()==1 && boxes.front().lowHz==292 && boxes.front().highHz==2560 &&
+          std::abs(boxes.front().rmsDbfs+26.99f)<.02f,"The merged box should contain both spectra once");
+    frames.push_back({1500,{a}});
+    boxes=stable.boxes(copy,frames,1500,1000,1,6,-1);
+    check(boxes.size()==1 && boxes.front().id==right+1 && boxes.front().highHz<400,
+          "The merged identity did not follow its surviving component");
+    raw.edit("Unknown, Unknown two"); copy.sync();
+    check(copy.count()==1 && copy.name(right)=="Percussion","A change in search order reassigned a correction");
+    check(!copy.restore(juce::JSON::parse("[42]")) && copy.name(right)=="Percussion","Invalid metadata damaged the layout");
 }
 void namesAndExamples() {
     PartNames parts;
@@ -212,7 +271,7 @@ void namesAndExamples() {
 }
 }
 int main() {
-    try { namesAndExamples(); wholeSongSearch(false); wholeSongSearch(true); discoveryAndActivity(); sharedLowRegister(); intermittentHorns(); }
+    try { namesAndExamples(); wholeSongSearch(false); wholeSongSearch(true); discoveryAndActivity(); sharedLowRegister(); intermittentHorns(); editSongParts(); }
     catch (const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }
     return 0;
 }

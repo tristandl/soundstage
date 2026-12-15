@@ -118,6 +118,7 @@ struct Summary {
         }
         if (highest<0) return;
         r.texture=textureOf(r.passage);
+        r.key=2*regionFor(r.passage)+int(!r.rhythmicPassages.empty());
         index.regions.push_back(std::move(r));
     }
 };

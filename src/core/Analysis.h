@@ -21,6 +21,11 @@ struct MeterLevels { float absoluteDb, relativeDb; };
 inline constexpr int frequencyBands=41, panColumns=21;
 using BandPowers = std::array<float,frequencyBands>;
 
+// Contributions to one measured object before its spectrum is collapsed
+// to quarter octaves. Shared across the seek history and scan examples.
+struct Contribution { float hz, pan, power; };
+using Contributions=std::vector<Contribution>;
+
 struct Object {
     int id{};
     int trebleSide{}; // -1/+1 for a connected directional treble region
@@ -38,6 +43,7 @@ struct Object {
     BandPowers spectrum{}; // assigned PCM power per quarter octave, centred on 20 * 2^(band/4) Hz
     float sideRegisterDb{-120}; // recent same-side register reference for directional energy
     float registerDb{-120}; // level relative to the strongest recent group in the same register
+    std::shared_ptr<const Contributions> bins;
     float confirmedDb{-120}; // minimum sustained relative level within the lookahead window
 };
 

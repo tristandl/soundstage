@@ -6,10 +6,25 @@ namespace stage {
 // stereo position. Audio is reconstructed on the playback worker.
 class SpectralSolo {
 public:
-    struct Target {
+    // A union of independent masks preserves separate stereo positions
+    // when several detections belong to the same instrument.
+    struct Bounds {
+        float low=0, high=20001, left=-1, right=2;
+        bool includes(float hz,float pan) const {
+            return hz>=low && hz<high && pan>=left && pan<right;
+        }
+        bool operator==(const Bounds&) const = default;
+    };
+    struct Mask {
         BandPowers shape{};
         float pan{},spread{};
+        Bounds bounds;
+    };
+    struct Target {
+        std::vector<Mask> masks;
         int gainDb{};
+        Target()=default;
+        void add(const SongRegion&,Bounds);
         explicit Target(const SongRegion&);
     };
     static constexpr int hop=512;

@@ -6,16 +6,20 @@
 #include <numbers>
 
 namespace stage {
-SpectralSolo::Target::Target(const SongRegion& region) {
+SpectralSolo::Target::Target(const SongRegion& region) { add(region,{}); }
+void SpectralSolo::Target::add(const SongRegion& region,Bounds bounds) {
+    auto& mask=masks.emplace_back();
+    mask.bounds=bounds;
+    auto& shape=mask.shape;
     // Retain the long-term profile but favour the chosen box when its
     // representative moment contains a more distinct partial.
     const auto local=spectralShape(region.passage);
     for (size_t i=0;i<shape.size();++i)
         shape[i]=.65f*region.shape[i]+.35f*local[i];
-    pan=std::clamp(.65f*region.pan+.35f*region.passage.pan,-1.f,1.f);
-    spread=std::clamp(.15f+.08f*(region.passage.right-region.passage.left),.15f,.30f);
-    if (region.passage.rmsDbfs>-120)
-        gainDb=std::clamp(int(std::round(-27.f-region.passage.rmsDbfs)),0,12);
+    mask.pan=std::clamp(.65f*region.pan+.35f*region.passage.pan,-1.f,1.f);
+    mask.spread=std::clamp(.15f+.08f*(region.passage.right-region.passage.left),.15f,.30f);
+    const int boost=region.passage.rmsDbfs>-120 ? std::clamp(int(std::round(-27.f-region.passage.rmsDbfs)),0,12) : 0;
+    gainDb=masks.size()==1 ? boost : std::min(gainDb,boost);
 }
 
 struct SpectralSolo::Impl {
@@ -34,28 +38,37 @@ struct SpectralSolo::Impl {
     Channel left,right;
     Spectrum work{};
     Window window{};
-    Gains profile{},gain{};
-    float pan,spread,leftGain,rightGain;
+    struct Profile {
+        Gains weights{};
+        float pan,spread,leftGain,rightGain;
+        Bounds bounds;
+    };
+    std::vector<Profile> profiles;
+    Gains gain{};
     float requestedGain,currentGain,release;
 
-    Impl(double sampleRate,const Target& target) : pan(target.pan),spread(target.spread) {
+    Impl(double sampleRate,const Target& target) {
         requestedGain=currentGain=std::pow(10.f,target.gainDb/20.f);
         release=1.f-std::exp(-1.f/float(sampleRate*.10));
-        const float angle=(pan+1)*std::numbers::pi_v<float>*.25f;
-        leftGain=std::cos(angle); rightGain=std::sin(angle);
         for (int i=0;i<size;++i)
             window[i]=.5f-.5f*std::cos(2*std::numbers::pi_v<float>*i/size);
-        const float peak=*std::max_element(target.shape.begin(),target.shape.end());
-        if (peak<=0) return;
-        for (int k=1;k<size/2;++k) {
-            const float hz=float(k*sampleRate/size);
-            if (hz<20 || hz>20000) continue;
-            const float band=4*std::log2(hz/20);
-            const int b=int(band);
-            const float amplitude=std::lerp(target.shape[b],target.shape[b+1],band-b)/peak;
-            // Compress the template so quieter partials can survive while
-            // unsupported gaps in the object's spectrum stay dark.
-            profile[k]=std::clamp((amplitude-.012f)/(.085f+amplitude)*1.1f,0.f,1.f);
+        for (const auto& mask:target.masks) {
+            const float peak=*std::max_element(mask.shape.begin(),mask.shape.end());
+            if (peak<=0) continue;
+            auto& profile=profiles.emplace_back();
+            profile.bounds=mask.bounds;
+            profile.pan=mask.pan;
+            profile.spread=mask.spread;
+            const float angle=(mask.pan+1)*std::numbers::pi_v<float>*.25f;
+            profile.leftGain=std::cos(angle); profile.rightGain=std::sin(angle);
+            for (int k=1;k<size/2;++k) {
+                const float hz=float(k*sampleRate/size);
+                if (hz<20 || hz>20000 || hz<mask.bounds.low || hz>=mask.bounds.high) continue;
+                const float band=4*std::log2(hz/20);
+                const int b=int(band);
+                const float amplitude=std::lerp(mask.shape[b],mask.shape[b+1],band-b)/peak;
+                profile.weights[k]=std::clamp((amplitude-.012f)/(.085f+amplitude)*1.1f,0.f,1.f);
+            }
         }
     }
     void analyse(Channel& channel,const float* samples) {
@@ -67,21 +80,24 @@ struct SpectralSolo::Impl {
     }
     void mask() {
         for (int k=1;k<size/2;++k) {
-            if (profile[k]==0) continue;
             const auto l=left.spectrum[k],r=right.spectrum[k];
             const float a=std::norm(l),b=std::norm(r);
             if (a+b<1.e-12f) { gain[k]=0; continue; }
-            // Compare this bin with the selected constant-power panner.
-            // Phase-inconsistent stereo bleed gets less weight even if its
-            // left and right magnitudes happen to have the expected ratio.
             const float balance=4/std::numbers::pi_v<float>*std::atan2(std::sqrt(b),std::sqrt(a))-1;
-            const float distance=(balance-pan)/spread;
-            const float direct=std::min(1.f,std::norm(leftGain*l+rightGain*r)/(a+b));
-            const float likelihood=std::exp(-.5f*distance*distance)*(.12f+.88f*direct);
-            gain[k]=std::lerp(gain[k],likelihood,likelihood>gain[k] ? .92f : .70f);
+            float best=0;
+            for (const auto& p:profiles) {
+                if (!p.weights[k] || balance<p.bounds.left || balance>=p.bounds.right) continue;
+                const float distance=(balance-p.pan)/p.spread;
+                const float direct=std::min(1.f,std::norm(p.leftGain*l+p.rightGain*r)/(a+b));
+                const float likelihood=std::exp(-.5f*distance*distance)*(.12f+.88f*direct);
+                best=std::max(best,p.weights[k]*likelihood);
+            }
+            // Take the union before smoothing so overlapping pieces never
+            // double the output. Keep explicitly excluded bins silent.
+            gain[k]=best>0 ? std::lerp(gain[k],best,best>gain[k] ? .92f : .70f) : 0.f;
         }
         for (int k=1;k<size/2;++k) {
-            const float weight=profile[k]*(.8f*gain[k]+.1f*(gain[k-1]+gain[k+1]));
+            const float weight=gain[k]>0 ? .8f*gain[k]+.1f*(gain[k-1]+gain[k+1]) : 0.f;
             for (auto* ch : {&left,&right}) {
                 ch->spectrum[k]*=weight;
                 ch->spectrum[size-k]=std::conj(ch->spectrum[k]);

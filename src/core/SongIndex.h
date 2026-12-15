@@ -10,6 +10,7 @@ Texture textureOf(const Object&);
 // A region describes observations across the file. The passage retains a real
 // measured box and sample position, independent of the live track numbering.
 struct SongRegion {
+    int key{}; // scan cell and rhythm variant, independent of the search names
     BandPowers shape{};
     InstrumentScores cues{};
     float pan{}, hz{}, tonal{}, voiced{}, sustain{}, bandwidth{}, movement{}, pulse{}, seconds{};

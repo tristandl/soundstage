@@ -34,6 +34,7 @@ float percentile(std::vector<Weighted>& data, float q) {
 struct Group {
     float fundamentalHz{};
     BandPowers spectrum{};
+    Contributions contributions;
     std::vector<Weighted> freqs, left, right;
     float energy{}, pcmEnergy{}, logHz{}, pan{}, coherence{}, side{}, low{}, high{}, peak{}, peakHz{};
     void add(const Bin& b, float e) {
@@ -41,6 +42,7 @@ struct Group {
         const float pcm=b.pcmPower * (e/b.power);
         pcmEnergy += pcm;
         spectrum[b.band] += pcm;
+        contributions.push_back({b.hz,b.pan,pcm});
         logHz += e * std::log2(b.hz);
         pan += e * b.pan;
         coherence += e * b.coherence;
@@ -430,6 +432,7 @@ struct Analyser::Impl {
             if (index>=directionalStart) o.trebleSide=index==directionalStart ? -1 : 1;
             float tail = (1 - cfg.coverage) / 2;
             o.spectrum=g.spectrum;
+            o.bins=std::make_shared<const Contributions>(std::move(g.contributions));
             o.fundamentalHz=g.fundamentalHz; o.peakShare=g.peak/g.energy;
             o.lowHz = percentile(g.freqs, tail); o.highHz = percentile(g.freqs, 1-tail);
             o.left = percentile(g.left, .05f); o.right = percentile(g.right, .95f);

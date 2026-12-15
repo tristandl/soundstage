@@ -6,8 +6,8 @@ class PartNameEditor final : public juce::Component {
 public:
     using Commit=std::function<void(juce::String)>;
     static void open(juce::Component& owner,const PartNames& parts,int track,
-                     const juce::String& current,Commit commit) {
-        auto* editor=new PartNameEditor(parts,track,current,std::move(commit));
+                     const juce::String& current,Commit commit,bool correction=false) {
+        auto* editor=new PartNameEditor(parts,track,current,std::move(commit),correction);
         juce::DialogWindow::LaunchOptions window;
         window.dialogTitle=track ? "Name part "+juce::String(track) : "Edit parts in this mix";
         window.dialogBackgroundColour=ink::panel;
@@ -19,13 +19,13 @@ public:
         if (track) editor->input.selectAll();
     }
 private:
-    PartNameEditor(const PartNames& parts,int track,const juce::String& current,Commit fn)
+    PartNameEditor(const PartNames& parts,int track,const juce::String& current,Commit fn,bool correction)
         : single(track!=0),commit(std::move(fn)) {
         auto names=parts.names();
         addAndMakeVisible(hint); addAndMakeVisible(input); addAndMakeVisible(apply); addAndMakeVisible(cancel);
         hint.setColour(juce::Label::textColourId,ink::paper);
         if (single) {
-            hint.setText("Choose a part or type a new name. This sound becomes its example.",juce::dontSendNotification);
+            hint.setText(correction ? "Name this part in this song. A shared name offers a merge." : "Choose a part or type a new name. This sound becomes its example.",juce::dontSendNotification);
             input.setName("Part name"); input.setText(current,false);
             input.onReturnKey=[this]{save();};
             choose.setTextWhenNothingSelected("Choose..."); choose.setName("Choose a listed part");
@@ -36,7 +36,7 @@ private:
             };
             addAndMakeVisible(choose);
         } else {
-            hint.setText("Type names on separate lines or use commas. Find a part shows likely passages.",juce::dontSendNotification);
+            hint.setText("Search for these instruments. To name detected sounds, use the Parts tab.",juce::dontSendNotification);
             input.setName("Parts in this mix"); input.setMultiLine(true); input.setReturnKeyStartsNewLine(true);
             input.setText(names.joinIntoString("\n"),false); input.setSelectAllWhenFocused(false);
             input.setCaretPosition(input.getTotalNumChars());

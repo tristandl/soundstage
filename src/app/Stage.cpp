@@ -374,7 +374,7 @@ void Stage::paint(juce::Graphics& g) {
     // cover their text. Prioritise the selected part, then the near ones.
     // Name the best visible match per candidate. Honour a pin, then prefer
     // audible tracks and keep an incumbent when two cue scores are close.
-    std::vector<int> nextLabels(size_t(parts.size()),0);
+    std::vector<int> nextLabels(size_t(mapping.stableParts ? songParts.size() : parts.size()),0);
     labelTracks.resize(nextLabels.size());
     std::vector<float> bestScores(nextLabels.size(),0.f);
     for (const auto& glyph : glyphs) {
@@ -398,7 +398,7 @@ void Stage::paint(juce::Graphics& g) {
         const int match=glyph.match.index;
         juce::String name;
         if (mapping.labelMode==2) name="Part "+juce::String(o.id);
-        else if (match>=0 && labelTracks[size_t(match)]==o.id) name=glyph.match.confirmed ? parts.name(match) : parts.label(match);
+        else if (match>=0 && labelTracks[size_t(match)]==o.id) name=displayName(glyph.match);
         else if (match<0 && o.trebleSide) name=o.trebleSide<0 ? "L treble" : "R treble";
         else name="#"+juce::String(o.id);
         const float tw=std::min(w,12.f+7.f*name.length());
@@ -426,9 +426,9 @@ void Stage::paint(juce::Graphics& g) {
         juce::String label="Part "+juce::String(pinned->id);
         const auto match=labelFor(*pinned);
         if (mapping.labelMode==1 && match.index>=0)
-            label=(match.confirmed ? parts.name(match.index) : parts.label(match.index))+"  "+label;
+            label=displayName(match)+"  "+label;
         if (following.isNotEmpty()) label=following;
-        if (mapping.stableParts && mapping.labelMode==1 && match.index>=0) label=parts.label(match.index);
+        if (mapping.stableParts && mapping.labelMode==1 && match.index>=0) label=songParts.label(match.index);
         if (held) label+=missing ? "  last seen" : "  fading";
         const float tagWidth=std::min(w,16+label.length()*7.f);
         auto tag=juce::Rectangle<float>(std::clamp(anchor.x+12,x0,x1-tagWidth),
