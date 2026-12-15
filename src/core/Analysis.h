@@ -23,7 +23,7 @@ using BandPowers = std::array<float,frequencyBands>;
 
 // Contributions to one measured object before its spectrum is collapsed
 // to quarter octaves. Shared across the seek history and scan examples.
-struct Contribution { float hz, pan, power; };
+struct Contribution { float hz, pan, power; float share=1; };
 using Contributions=std::vector<Contribution>;
 
 struct Object {

@@ -42,7 +42,7 @@ struct Group {
         const float pcm=b.pcmPower * (e/b.power);
         pcmEnergy += pcm;
         spectrum[b.band] += pcm;
-        contributions.push_back({b.hz,b.pan,pcm});
+        contributions.push_back({b.hz,b.pan,pcm,unit(e/b.power)});
         logHz += e * std::log2(b.hz);
         pan += e * b.pan;
         coherence += e * b.coherence;
@@ -272,13 +272,103 @@ struct Analyser::Impl {
         return share;
     }
 
+    // Follow resolved peaks for eight hops (about 120 ms at normal rates).
+    // Compare changes in level and pitch, independent of the absolute levels
+    // of the fundamental and its upper partials.
+    struct Peak {
+        size_t index;
+        float hz,pan;
+        int age=1;
+        std::array<float,9> levels{},pitches{};
+    };
+    std::vector<Peak> lastPeaks;
+    // Keep the narrow-bin envelopes too. A quiet partial near a louder
+    // neighbour can stop being a local maximum while its level still
+    // rises and falls with the lower note.
+    std::array<std::vector<float>,9> envelopes;
+    int cursor{};
+    enum class Motion { unknown, linked, independent };
+    Motion motion(const Peak& root,int k,float binHz) const {
+        const int count=root.age;
+        if (count<5) return Motion::unknown;
+        float a=0,b=0,aa=0,bb=0,ab=0;
+        for (int i=0;i<count;++i) {
+            if (std::abs(root.pitches[i]-root.hz)>.22f*binHz) return Motion::unknown;
+            const float x=root.levels[i]-root.levels[0];
+            const float y=envelopes[(cursor+9-i)%9][k]-envelopes[cursor][k];
+            if (std::abs(x)>18 || std::abs(y)>18) return Motion::unknown;
+            a+=x; b+=y; aa+=x*x; bb+=y*y; ab+=x*y;
+        }
+        aa-=a*a/count; bb-=b*b/count; ab-=a*b/count;
+        if (aa<.35f*count || bb<.35f*count) return Motion::unknown;
+        const float correlation=ab/std::sqrt(aa*bb);
+        if (correlation>.88f && aa+bb-2*ab<1.5f*count) return Motion::linked;
+        if (correlation<.15f) return Motion::independent;
+        return Motion::unknown;
+    }
+    void followPeak(Peak& p,float binHz) const {
+        const float range=std::max(.65f*binHz,.065f*p.hz);
+        auto it=std::lower_bound(lastPeaks.begin(),lastPeaks.end(),p.hz-range,
+                                 [](const Peak& a,float hz){return a.hz<hz;});
+        const Peak* best=nullptr;
+        float cost=1.f;
+        for (;it!=lastPeaks.end() && it->hz<p.hz+range;++it) {
+            const float d=std::abs(p.hz-it->hz)/range+std::abs(p.pan-it->pan)/.25f;
+            if (d<cost) {cost=d; best=&*it;}
+        }
+        p.pitches[0]=p.hz;
+        if (!best) return;
+        p.age=std::min(9,best->age+1);
+        std::copy_n(best->levels.begin(),p.age-1,p.levels.begin()+1);
+        std::copy_n(best->pitches.begin(),p.age-1,p.pitches.begin()+1);
+    }
+    struct Link {
+        bool compatible{},moving{};
+        float rootShare=1;
+    };
+    static Link comparePeaks(const Peak& base,const Peak& upper,int harmonic,float tolerance) {
+        const int common=std::min(base.age,upper.age);
+        // A fresh note on top of an already ringing one is weak evidence,
+        // even if it lands on an exact harmonic for a few frames.
+        if (common<5 && std::abs(base.age-upper.age)>3 && base.hz<135) return {};
+        if (common<3) return {true,false};
+        float mismatch=0,change=0,pitchError=0;
+        std::array<float,9> ratios{};
+        for (int i=0;i<common;++i) {
+            ratios[i]=base.levels[i]-upper.levels[i];
+            if (!i) continue;
+            const float a=base.levels[i]-base.levels[i-1],b=upper.levels[i]-upper.levels[i-1];
+            mismatch+=std::min(16.f,std::abs(a-b));
+            change+=std::min(std::abs(a),std::abs(b));
+            pitchError+=std::min(3.f,std::abs(base.pitches[i]*harmonic-upper.pitches[i])/tolerance);
+        }
+        std::sort(ratios.begin(),ratios.begin()+common);
+        const float spread=ratios[common-1-common/6]-ratios[common/6];
+        const float excess=base.levels[0]-upper.levels[0]-ratios[common/4];
+        const float steps=float(common-1);
+        const bool moving=change>3.f && mismatch<change*.55f && spread<3.5f;
+        // Pitch bends, vibrato and changing formants move energy across
+        // bins. Veto a resolved stack only on clear contradictory motion.
+        const bool aligned=pitchError<steps*2.2f && spread<10.f && mismatch<steps*5.f;
+        // A transient on the fundamental can add energy without brightening
+        // the harmonics. Reserve the estimated excess for the residual masks.
+        if (excess>4 && common>=5 && pitchError<steps*1.8f)
+            return {true,false,std::pow(10.f,-.1f*excess)};
+        if (harmonic>4 && base.hz<135 && common>=5 && mismatch>change && spread>2.5f)
+            return {};
+        return {aligned,moving};
+    }
+
     // Only combine resolved partials. A spectral valley can separate two
     // harmonics of a voice just as easily as two independent instruments.
     std::vector<Group> harmonicGroups(const std::vector<Bin>& bins, const std::vector<float>& treble,
-                                      std::vector<bool>& assigned) const {
-        struct Peak { size_t index; float hz; };
+                                      std::vector<float>& assigned) {
         std::vector<Peak> peaks;
         const float binHz=float(rate/n);
+        cursor=(cursor+1)%9;
+        auto& envelope=envelopes[cursor];
+        envelope.assign(size_t(n/2),-120.f);
+        for (const auto& b:bins) if (b.hz<=5100) envelope[std::lround(b.hz/binHz)]=db(b.pcmPower);
         for (size_t i=0;i<bins.size();++i) {
             const auto& b=bins[i];
             if (b.hz>5000) break;
@@ -288,30 +378,69 @@ struct Analyser::Impl {
             if (b.pcmPower<=std::max(left,right)) continue;
             const float a=db(left), c=db(right), middle=db(b.pcmPower);
             float offset=.5f*(a-c)/std::min(-1e-5f,a+c-2*middle);
-            peaks.push_back({i,b.hz+binHz*std::clamp(offset,-.5f,.5f)});
+            auto& p=peaks.emplace_back(Peak{i,b.hz+binHz*std::clamp(offset,-.5f,.5f),b.pan});
+            p.levels[0]=middle;
+            followPeak(p,binHz);
         }
         std::vector<Group> result;
         for (const auto& root : peaks) {
             if (root.hz>500 || result.size()>=6) break;
-            if (root.hz<std::max(80.f,3.5f*binHz) || assigned[root.index]) continue;
+            if (root.hz<std::max(38.f,1.65f*binHz) || assigned[root.index]) continue;
             const auto& base=bins[root.index];
             std::vector<size_t> partials{root.index};
-            int lowMatches=0;
+            int lowMatches=0,linked=0;
+            bool lockedPair=false;
+            std::vector<float> shares;
             for (int harmonic=2;harmonic<=24 && harmonic*root.hz<=5000;++harmonic) {
                 const float target=harmonic*root.hz;
                 const float tolerance=std::min(.18f*root.hz,.32f*binHz+.006f*target);
+                const int k=int(std::lround(target/binHz));
+                if (k>=n/2) break;
+                const auto timing=motion(root,k,binHz);
+                if (timing==Motion::independent && harmonic>4) continue;
+                if (timing==Motion::linked && std::abs(target-k*binHz)<.42f*binHz) {
+                    auto bin=std::lower_bound(bins.begin(),bins.end(),(k-.5f)*binHz,
+                                             [](const Bin& b,float hz){return b.hz<hz;});
+                    if (bin!=bins.end() && bin->hz<(k+.5f)*binHz && std::abs(bin->pan-base.pan)<.12f &&
+                        bin->pcmPower>base.pcmPower*.0005f && bin->pcmPower<base.pcmPower*16) {
+                        const auto index=size_t(bin-bins.begin());
+                        if (!assigned[index] && treble[index]<.25f) {
+                            // With only two peaks, require two independently
+                            // resolved maxima and strong common motion.
+                            lockedPair=root.hz<135 && harmonic<=5 && root.age>=7 &&
+                                std::abs(bin->pan-base.pan)<.075f && bin->coherence>.85f &&
+                                k>1 && k+1<n/2 && envelope[k]>envelope[k-1]+1.5f &&
+                                envelope[k]>envelope[k+1]+1.5f;
+                            partials.push_back(index);
+                            ++linked;
+                            shares.push_back(1);
+                            if (harmonic<=4) ++lowMatches;
+                            continue;
+                        }
+                    }
+                }
                 auto it=std::lower_bound(peaks.begin(),peaks.end(),target-tolerance,
                                          [](const Peak& p,float hz){return p.hz<hz;});
                 for (;it!=peaks.end() && it->hz<=target+tolerance;++it) {
                     const auto& b=bins[it->index];
                     if (assigned[it->index] || std::abs(b.pan-base.pan)>.11f ||
                         b.pcmPower<base.pcmPower*.0005f || b.pcmPower>base.pcmPower*16) continue;
+                    const auto link=comparePeaks(root,*it,harmonic,tolerance);
+                    if (!link.compatible) continue;
+                    if (link.moving || (std::min(root.age,it->age)>=5 && std::abs(it->hz-target)<.65f*tolerance))
+                        ++linked;
+                    shares.push_back(link.rootShare);
                     partials.push_back(it->index);
                     if (harmonic<=4) ++lowMatches;
                     break;
                 }
             }
-            if (partials.size()<4 || lowMatches<2) continue;
+            const bool sparse=partials.size()==3 && linked==2 && lowMatches>=1;
+            const bool pair=partials.size()==2 && lockedPair;
+            if (!pair && !sparse && (partials.size()<4 || lowMatches<2)) continue;
+            if (!pair && root.hz<85 && linked<2) continue;
+            std::sort(shares.begin(),shares.end());
+            const float rootShare=shares[shares.size()/2];
             auto& group=result.emplace_back();
             group.fundamentalHz=root.hz;
             for (auto index : partials) {
@@ -319,13 +448,15 @@ struct Analyser::Impl {
                 // stereo placement and directional treble in their own masks.
                 for (size_t i=index>2 ? index-2 : 0;i<std::min(bins.size(),index+3);++i) {
                     const auto& b=bins[i];
-                    if (assigned[i] || std::abs(b.hz-bins[index].hz)>2.1f*binHz ||
+                    if (assigned[i] || std::abs(b.hz-bins[index].hz)>1.1f*binHz ||
                         std::abs(b.pan-base.pan)>.15f || treble[i]>=1) continue;
-                    group.add(b,b.power*(1-treble[i]));
-                    assigned[i]=true;
+                    const bool nearRoot=std::abs(b.hz-root.hz)<.5f*root.hz;
+                    assigned[i]=nearRoot ? rootShare : 1.f;
+                    group.add(b,b.power*(1-treble[i])*assigned[i]);
                 }
             }
         }
+        lastPeaks=std::move(peaks);
         return result;
     }
 
@@ -333,7 +464,7 @@ struct Analyser::Impl {
         StereoEnergy grid{}, residual{};
         Group directional[2];
         auto treble=trebleWeights(bins);
-        std::vector<bool> assigned(bins.size());
+        std::vector<float> assigned(bins.size());
         auto tonal=harmonicGroups(bins,treble,assigned);
         for (size_t k=0;k<bins.size();++k) {
             const auto& b=bins[k];
@@ -344,7 +475,7 @@ struct Analyser::Impl {
                 for (int j=pi;j<=std::min(pi+1,pans-1);++j) {
                     float power=b.power*(1-std::abs(f-i))*(1-std::abs(p-j));
                     grid[i*pans+j]+=power;
-                    if (!assigned[k]) residual[i*pans+j]+=power*(1-treble[k]);
+                    residual[i*pans+j]+=power*(1-treble[k])*(1-assigned[k]);
                 }
         }
         const float memory=std::exp(-step/float(rate*.12));
@@ -407,7 +538,7 @@ struct Analyser::Impl {
         // Overlapping local masks. Normalisation preserves assigned TF power.
         for (size_t k=0;k<bins.size();++k) {
             const auto& b=bins[k];
-            if (assigned[k] || treble[k]>=1) continue;
+            if (assigned[k]>=1 || treble[k]>=1) continue;
             std::array<float,maxTracks> weights{};
             float sum = 0, f = bandFor(b.hz), p = panFor(b.pan);
             for (size_t i = 0; i < seeds.size(); ++i) {
@@ -418,7 +549,7 @@ struct Analyser::Impl {
                 }
             }
             if (sum > 0) for (size_t i = 0; i < groups.size(); ++i)
-                if (weights[i] > sum*0.001f) groups[groupOf[i]].add(b, b.power * (1-treble[k]) * weights[i]/sum);
+                if (weights[i] > sum*0.001f) groups[groupOf[i]].add(b, b.power * (1-treble[k]) * (1-assigned[k]) * weights[i]/sum);
         }
         std::vector<Object> objects;
         for (auto& group : tonal) groups.push_back(std::move(group));
@@ -469,6 +600,9 @@ struct Analyser::Impl {
             float bestCost = 1;
             for (auto& t : tracks) {
                 if (!t.missed || o.trebleSide!=t.obj.trebleSide) continue;
+                // A new residual under a pitched note must not inherit that
+                // note's sustain and bass scores when a kick lands.
+                if ((o.fundamentalHz>0)!=(t.obj.fundamentalHz>0)) continue;
                 // Two lateral parts can share a register. A returning left
                 // part should not silently inherit the right part's identity.
                 if (o.pan*t.obj.pan<0 && std::abs(o.pan-t.obj.pan)>.28f

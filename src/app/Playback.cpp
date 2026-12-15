@@ -136,9 +136,10 @@ void Playback::startAudio(double seconds, bool resume) {
     // The previous worker and callback have both stopped. A seek starts a
     // fresh overlap history, keeping only the chosen spectral profile.
     for (int i=0;i<2;++i) {
-        if (activeMonitor==firstSolo+i)
+        if (activeMonitor==firstSolo+i) {
             solos[i]=std::make_shared<SoloBuffer>(streamRate,solos[i]->target,mutedMix);
-        else solos[i].reset();
+            solos[i]->filter.startAt(origin);
+        } else solos[i].reset();
     }
     monitorGains.fill(0); monitorGains[activeMonitor]=1;
     fifo.reset(); consumed = 0; primed = false; shortReads = 0;
@@ -216,6 +217,7 @@ void Playback::listenToPart(const stage::SpectralSolo::Target& target,bool mute)
     const juce::ScopedLock callback(devices.getAudioCallbackLock());
     std::lock_guard lock(soloMutex);
     buffer->input=consumed.load();
+    buffer->filter.startAt(origin+buffer->input/streamRate);
     buffer->ready=buffer->input;
     solos[nextSolo]=std::move(buffer);
     switchMonitor(firstSolo+nextSolo);
@@ -316,7 +318,7 @@ void Playback::scanSong() {
             const auto length=reader->lengthInSamples;
             stage::Analyser analyser(rate,cfg);
             const int hop=analyser.hop();
-            stage::SongSurvey survey(hop/rate);
+            stage::SongSurvey survey(hop/rate,rate,cfg.fftSize);
             juce::AudioBuffer<float> buf(2,hop);
             const auto end=length+cfg.fftSize+std::llround(rate*cfg.lookaheadMs*.001)+hop;
             for (juce::int64 pos=0;pos<end;pos+=hop) {

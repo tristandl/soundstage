@@ -131,8 +131,33 @@ struct Cell {
 
 }
 struct SongSurvey::Impl {
-    explicit Impl(double step):dt(step) {}
-    double dt;
+    explicit Impl(double step,double sampleRate=0,int size=0):dt(step),rate(sampleRate),fftSize(size) {
+        if (rate>0 && size>0) {
+            notes=std::make_shared<NoteTimeline>();
+            notes->hopSeconds=dt;
+            notes->binHz=rate/size;
+        }
+    }
+    double dt,rate;
+    int fftSize;
+    std::shared_ptr<NoteTimeline> notes;
+    void capture(const Object& o,int key) {
+        if (!o.bins || o.bins->empty()) return;
+        const auto texture=textureOf(o);
+        const bool pitched=texture!=Texture::general;
+        // An unpitched bass drum is a competitor for the sub bins only.
+        const bool attack=!pitched && o.centreHz<175 && o.instrumentScores[size_t(Instrument::kick)]>.25f;
+        if (!pitched && !attack) return;
+        float peak=0;
+        for (const auto& b:*o.bins) peak=std::max(peak,b.power);
+        for (const auto& b:*o.bins) {
+            if (b.power<peak*.0005f || b.hz>5000 || std::abs(b.pan-o.pan)>.22f) continue;
+            // A lone sustained note is useful evidence at its peak. It
+            // cannot lay claim to every other bin in the same broad band.
+            if (o.fundamentalHz<=0 && std::abs(b.hz-o.peakHz)>1.5*notes->binHz) continue;
+            notes->slices.back().bins.push_back({b.hz,b.pan,std::sqrt(b.share),attack ? -1 : key});
+        }
+    }
     int offset=0,window=0;
     std::int64_t blockStart{},blockEnd{};
     std::array<std::int64_t,block> times{};
@@ -172,6 +197,7 @@ struct SongSurvey::Impl {
         ++window; offset=0;
     }
     void observe(const Frame& f) {
+        if (notes) notes->slices.push_back({(f.sample-fftSize*.5)/rate,{}});
         if (!offset) blockStart=f.energySample;
         blockEnd=f.energySample+1;
         times[offset]=f.energySample;
@@ -179,10 +205,12 @@ struct SongSurvey::Impl {
         for (const auto& o:f.objects) {
             if (o.releasing || o.rmsDbfs < -76 || o.centreHz<20 || o.highHz<o.lowHz || o.lowHz<=0) continue;
             auto& incumbent=strongest[regionFor(o)];
-            if (!incumbent || o.rmsDbfs>incumbent->rmsDbfs) incumbent=&o;
+            if (!incumbent || ((o.fundamentalHz>0)!=(incumbent->fundamentalHz>0)
+                    ? o.fundamentalHz>0 : o.rmsDbfs>incumbent->rmsDbfs)) incumbent=&o;
         }
         for (size_t i=0;i<strongest.size();++i) if (strongest[i]) {
             const auto& o=*strongest[i]; auto& c=cells[i]; auto& w=c.window; auto& r=w.region;
+            if (notes) capture(o,2*int(i));
             ++w.count;
             const auto shape=spectralShape(o);
             for (size_t b=0;b<shape.size();++b) r.shape[b]+=shape[b];
@@ -233,10 +261,12 @@ struct SongSurvey::Impl {
         for (const auto& c:cells) {
             c.all.appendTo(index,dt); c.beats.appendTo(index,dt);
         }
+        for (auto& r:index.regions) r.notes=notes;
         return index;
     }
 };
 SongSurvey::SongSurvey(double dt):impl(std::make_unique<Impl>(dt)) {}
+SongSurvey::SongSurvey(double dt,double rate,int fftSize):impl(std::make_unique<Impl>(dt,rate,fftSize)) {}
 SongSurvey::~SongSurvey()=default;
 void SongSurvey::observe(const Frame& f) {impl->observe(f);}
 SongIndex SongSurvey::finish() {return impl->finish();}

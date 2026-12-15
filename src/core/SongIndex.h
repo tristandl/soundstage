@@ -7,6 +7,16 @@ namespace stage {
 enum class Texture { general, bassNote, mellow, bright };
 Texture textureOf(const Object&);
 
+// Sparse observations at the scan hop rate. One shared timeline serves all
+// parts, including their splits, merges and exported stems. Times are in
+// source seconds so monitoring can run at a different device sample rate.
+struct NoteTimeline {
+    struct Bin { float hz,pan,share; int owner; };
+    struct Slice { double seconds; std::vector<Bin> bins; };
+    double binHz{},hopSeconds{};
+    std::vector<Slice> slices;
+};
+
 // A region describes observations across the file. The passage retains a real
 // measured box and sample position, independent of the live track numbering.
 struct SongRegion {
@@ -23,12 +33,14 @@ struct SongRegion {
     std::vector<Interval> phrases;
     Object passage;
     std::int64_t sample{};
+    std::shared_ptr<const NoteTimeline> notes;
 };
 struct SongIndex { std::vector<SongRegion> regions; };
 
 class SongSurvey {
 public:
     explicit SongSurvey(double hopSeconds);
+    SongSurvey(double hopSeconds,double sampleRate,int fftSize);
     ~SongSurvey();
     void observe(const Frame&);
     SongIndex finish();

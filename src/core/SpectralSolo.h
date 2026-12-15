@@ -19,6 +19,9 @@ public:
         BandPowers shape{};
         float pan{},spread{};
         Bounds bounds;
+        std::shared_ptr<const NoteTimeline> notes;
+        int key{};
+        bool pitched{};
     };
     struct Target {
         std::vector<Mask> masks;
@@ -34,6 +37,8 @@ public:
     enum class Output { audition, stem, remainder };
     SpectralSolo(double sampleRate,const Target&,Output=Output::audition);
     ~SpectralSolo();
+    // Set the source position of the first input sample before the first hop.
+    void startAt(double seconds);
 
     // Each call consumes and emits one stereo hop. Supply zeroes for the
     // final three hops to emit the complete tail.

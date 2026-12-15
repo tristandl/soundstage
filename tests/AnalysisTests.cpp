@@ -352,6 +352,138 @@ void spectralSolo() {
             check(error[i]<.01*power[i],"Solo leaked the other side, shifted the target, or ignored a pan swap");
     }
 }
+namespace temporal {
+using Solo=stage::SpectralSolo;
+constexpr int note=24576;
+constexpr int length=note*6;
+float pitch(int i) {return (i/note)%2==0 ? 70.3125f : 93.75f;}
+float wave(int i) {
+    const float root=pitch(i);
+    const float env=.8f+.17f*tone(i,5.86f);
+    const float bass=env*(.13f*tone(i,root)+.064f*tone(i,2*root)+.045f*tone(i,3*root)+.026f*tone(i,10*root));
+    // The voice shares the centre and some of the bass's quarter octaves.
+    const float voice=(.68f+.23f*tone(i,3.4f))*(.05f*tone(i,328.125f)+.042f*tone(i,656.25f)+.039f*tone(i,984.375f)+.03f*tone(i,1312.5f));
+    // Every note gets a separate sub attack on the very same fundamental.
+    const int sinceAttack=i%note-12288;
+    const float kick=sinceAttack>=0 && sinceAttack<3072 ? .30f*tone(i,root) : 0;
+    return bass+voice+kick;
+}
+stage::SongIndex analyse() {
+    stage::Analyser analyser(rate,{});
+    const int step=analyser.hop();
+    stage::SongSurvey scan(double(step)/rate,rate,2048);
+    std::vector<float> in(step);
+    int stacks=0,attack=0;
+    for (int i=0;i<length+rate/3;i+=step) {
+        for (int k=0;k<step;++k) in[k]=i+k<length ? wave(i+k) : 0.f;
+        auto f=analyser.push(in.data(),in.data());
+        if (!f || f->energySample<0 || f->energySample>=length) continue;
+        scan.observe(*f);
+        for (auto& o:f->objects) if (!o.releasing && o.fundamentalHz>0 && o.fundamentalHz<135) {
+            ++stacks;
+            if (f->energySample%note>13000 && f->energySample%note<15000) ++attack;
+        }
+    }
+    check(stacks>85 && attack>4,"Bass stacks disappeared below 82 Hz or during sub attacks");
+    return scan.finish();
+}
+std::vector<float> render(const Solo::Target& t,int start=0,Solo::Output output=Solo::Output::stem) {
+    Solo mask(rate,t,output);
+    mask.startAt(double(start)/rate);
+    std::array<float,Solo::hop> in{},a{},b{};
+    std::vector<float> result(length);
+    for (int i=start;i<length+Solo::latency;i+=Solo::hop) {
+        for (int k=0;k<Solo::hop;++k) in[k]=i+k<length ? wave(i+k) : 0;
+        mask.process(in.data(),in.data(),a.data(),b.data());
+        const int offset=i-Solo::latency;
+        if (offset>=start) std::copy_n(a.data(),Solo::hop,result.data()+offset);
+    }
+    return result;
+}
+float projection(const std::vector<float>& audio,float hz,int start,int count) {
+    double sum=0;
+    for (int i=start;i<start+count;++i) sum+=audio[i]*tone(i,hz);
+    return float(2*sum/count);
+}
+
+void pairMotion() {
+    for (bool same:{true,false}) {
+        auto frames=run(70,{},[=](int n) {
+            float envelope=.65f+.30f*tone(n,5.f);
+            float upper=same ? envelope : 1.30f-envelope;
+            float mix=.15f*envelope*tone(n,70.3125f)+.06f*upper*tone(n,210.9375f);
+            return std::pair{mix,mix};
+        });
+        int grouped=0;
+        for (const auto& f:frames) for (const auto& o:f.objects)
+            if (!o.releasing && std::abs(o.fundamentalHz-70.3125f)<3.f) ++grouped;
+        check(same ? grouped>26 : grouped<4,"A static frequency ratio overruled common or opposing motion");
+    }
+}
+void deviceRate() {
+    // A scan made at 48 kHz, played on a 44.1 kHz device after a seek.
+    auto notes=std::make_shared<stage::NoteTimeline>();
+    notes->binHz=48000./2048;
+    notes->hopSeconds=.015;
+    stage::SongRegion r;
+    r.texture=stage::Texture::mellow;
+    r.key=312;
+    r.shape[12]=r.passage.spectrum[12]=1;
+    r.notes=notes;
+    for (int i=0;i<30;++i)
+        notes->slices.push_back({4.0+i*.015,{{937.5f,0,1,r.key},{960.9375f,0,1,r.key},{914.0625f,0,1,r.key}}});
+    auto measure=[&](double start) {
+        Solo mask(44100,Solo::Target(r),Solo::Output::stem);
+        mask.startAt(start);
+        std::array<float,Solo::hop> in{},l{},right{};
+        double sum=0;
+        for (int h=0;h<20;++h) {
+            for (int k=0;k<Solo::hop;++k)
+                in[k]=float(.1*std::sin(2*std::numbers::pi*937.5*(h*Solo::hop+k)/44100));
+            mask.process(in.data(),in.data(),l.data(),right.data());
+            if (h>6) for (float v:l) sum+=v*v;
+        }
+        return sum;
+    };
+    check(measure(4)>10 && measure(0)<.01,"Notes were looked up at the device rate or wrong playhead position");
+}
+void separation() {
+    const auto index=analyse();
+    auto it=std::find_if(index.regions.begin(),index.regions.end(),[](auto& r){
+        return r.texture==stage::Texture::bassNote && std::abs(r.pan)<.1f;
+    });
+    check(it!=index.regions.end() && it->notes,"No bass guidance in the full-song scan");
+    Solo::Target follow(*it),fixed=follow;
+    fixed.masks.front().notes.reset();
+    const auto guided=render(follow),prior=render(fixed);
+    struct Levels {float bass{},upper{},voice{},attack{};};
+    auto measure=[](const auto& y) {
+        Levels m;
+        for (int i=0;i<length;i+=note) {
+            const auto f=pitch(i);
+            m.bass+=std::abs(projection(y,f,i+4096,6144));
+            m.upper+=std::abs(projection(y,10*f,i+4096,6144));
+            m.voice+=std::abs(projection(y,328.125f,i+4096,6144));
+            m.attack+=std::abs(projection(y,f,i+12800,2048));
+        }
+        return m;
+    };
+    const auto a=measure(guided),b=measure(prior);
+    check(a.bass>.48f && a.upper>.08f,"Lost the bass note or its tenth partial");
+    check(a.voice<b.voice*.65f && a.attack<b.attack*.65f,
+          "Shared timing did not reduce independent vocal and kick leakage");
+    const auto muted=render(follow,0,Solo::Output::remainder);
+    const auto seek=render(follow,note);
+    for (int i=0;i<length;++i) {
+        check(std::abs(guided[i]+muted[i]-wave(i))<2e-5f,"Guidance broke complementary mute");
+        if (i>note+8192) check(std::abs(guided[i]-seek[i])<2e-5f,"Seek restarted note guidance at zero");
+    }
+    Solo::Target split;
+    Solo::Bounds lo; lo.high=300;
+    split.add(*it,lo);
+    check(measure(render(split)).upper<.003f,"Guidance overrode an explicit frequency split");
+}
+}
 void editedSolo() {
     using Solo=stage::SpectralSolo;
     stage::SongRegion region;
@@ -406,7 +538,7 @@ void mapping() {
 }
 int main() {
     try {
-        spectralSolo(); editedSolo(); spatial(); groupingAndLifetime(); spectralInterval(); harmonicsAndOverlap(); panAndLevelGeometry(); directionalShakerCue(); timing(); visualTiming(); percussionHistory(); quietStereoDetail(); mapping();
+        spectralSolo(); temporal::pairMotion(); temporal::deviceRate(); temporal::separation(); editedSolo(); spatial(); groupingAndLifetime(); spectralInterval(); harmonicsAndOverlap(); panAndLevelGeometry(); directionalShakerCue(); timing(); visualTiming(); percussionHistory(); quietStereoDetail(); mapping();
         std::cout<<"Passed stereo, spectral, level, tracking, silence, timing, lookahead and mapping checks.\n";
     } catch (const std::exception& ex) {std::cerr<<ex.what()<<"\n"; return 1;}
 }

@@ -10,6 +10,9 @@ SpectralSolo::Target::Target(const SongRegion& region) { add(region,{}); }
 void SpectralSolo::Target::add(const SongRegion& region,Bounds bounds) {
     auto& mask=masks.emplace_back();
     mask.bounds=bounds;
+    mask.notes=region.notes;
+    mask.key=region.key;
+    mask.pitched=region.texture!=Texture::general;
     auto& shape=mask.shape;
     // Retain the long-term profile but favour the chosen box when its
     // representative moment contains a more distinct partial.
@@ -39,16 +42,22 @@ struct SpectralSolo::Impl {
     Spectrum work{};
     Window window{};
     struct Profile {
-        Gains weights{};
+        Gains weights{},guided{};
+        std::shared_ptr<const NoteTimeline> notes;
+        int key{};
+        bool pitched{};
         float pan,spread,leftGain,rightGain;
         Bounds bounds;
     };
     std::vector<Profile> profiles;
-    Gains gain{};
+    Gains gain{},own{},other{};
+    const double rate;
+    double origin{};
+    std::int64_t inputSamples{};
     float requestedGain,currentGain,release;
 
     const Output mode;
-    Impl(double sampleRate,const Target& target,Output choice):mode(choice) {
+    Impl(double sampleRate,const Target& target,Output choice):rate(sampleRate),mode(choice) {
         requestedGain=currentGain=std::pow(10.f,target.gainDb/20.f);
         release=1.f-std::exp(-1.f/float(sampleRate*.10));
         for (int i=0;i<size;++i)
@@ -58,6 +67,9 @@ struct SpectralSolo::Impl {
             if (peak<=0) continue;
             auto& profile=profiles.emplace_back();
             profile.bounds=mask.bounds;
+            profile.notes=mask.notes;
+            profile.key=mask.key;
+            profile.pitched=mask.pitched;
             profile.pan=mask.pan;
             profile.spread=mask.spread;
             const float angle=(mask.pan+1)*std::numbers::pi_v<float>*.25f;
@@ -79,7 +91,52 @@ struct SpectralSolo::Impl {
         for (int i=0;i<size;++i) work[i]=window[i]*input[i];
         fft.perform(work.data(),channel.spectrum.data(),false);
     }
+    // Use local evidence to follow the *current* note through the broad
+    // song profile. Interpolate two adjacent scan hops at the centre of this
+    // synthesis window, including after a seek or device-rate conversion.
+    void guide(Profile& p,double seconds) {
+        const auto& timeline=*p.notes;
+        const auto& slices=timeline.slices;
+        p.guided=p.weights;
+        if (slices.empty()) return;
+        const auto next=std::lower_bound(slices.begin(),slices.end(),seconds,
+            [](const auto& frame,double time){return frame.seconds<time;});
+        auto blend=[&](const NoteTimeline::Slice& frame) {
+            const float t=float(1-std::abs(seconds-frame.seconds)/timeline.hopSeconds);
+            if (t<=0 || frame.bins.empty()) return;
+            own.fill(0); other.fill(0);
+            float present=0;
+            const double step=rate/size;
+            const double width=std::max(step,timeline.binHz);
+            for (const auto& b:frame.bins) {
+                if (b.owner<0 && !p.pitched) continue;
+                const bool mine=b.owner==p.key;
+                const float side=std::clamp(1.f-(std::abs(b.pan-p.pan)-.12f)/.16f,0.f,1.f);
+                if (side<=0) continue;
+                if (mine) present=std::max(present,side);
+                auto& dst=mine ? own : other;
+                const int lo=std::max(1,int(std::ceil((b.hz-width)/step)));
+                const int hi=std::min(size/2-1,int((b.hz+width)/step));
+                for (int k=lo;k<=hi;++k) {
+                    const float support=float(1-std::abs(b.hz-k*step)/width);
+                    dst[k]=std::max(dst[k],support*side*b.share);
+                }
+            }
+            // A short-lived tracking gap should not turn the audio into a
+            // hard gate. In the absence of evidence, keep the original mask.
+            const int end=std::min(size/2,2+int((5000+width)/step));
+            for (int k=1;k<end;++k) {
+                const float prior=p.weights[k]*(1-.93f*present)*(1-.96f*other[k]);
+                p.guided[k]+=t*(std::max(own[k],prior)-p.weights[k]);
+            }
+        };
+        if (next!=slices.end()) blend(*next);
+        if (next!=slices.begin()) blend(*std::prev(next));
+    }
     void mask() {
+        const auto seconds=origin+(inputSamples+hop-size/2)/rate;
+        inputSamples+=hop;
+        for (auto& p:profiles) if (p.notes) guide(p,seconds);
         for (int k=1;k<size/2;++k) {
             const auto l=left.spectrum[k],r=right.spectrum[k];
             const float a=std::norm(l),b=std::norm(r);
@@ -87,11 +144,12 @@ struct SpectralSolo::Impl {
             const float balance=4/std::numbers::pi_v<float>*std::atan2(std::sqrt(b),std::sqrt(a))-1;
             float best=0;
             for (const auto& p:profiles) {
-                if (!p.weights[k] || balance<p.bounds.left || balance>=p.bounds.right) continue;
+                const float weight=p.notes ? std::clamp(p.guided[k],0.f,1.f) : p.weights[k];
+                if (weight<=0 || !p.bounds.includes(float(k*rate/size),balance)) continue;
                 const float distance=(balance-p.pan)/p.spread;
                 const float direct=std::min(1.f,std::norm(p.leftGain*l+p.rightGain*r)/(a+b));
                 const float likelihood=std::exp(-.5f*distance*distance)*(.12f+.88f*direct);
-                best=std::max(best,p.weights[k]*likelihood);
+                best=std::max(best,weight*likelihood);
             }
             // Take the union before smoothing so overlapping pieces never
             // double the output. Keep explicitly excluded bins silent.
@@ -118,6 +176,7 @@ struct SpectralSolo::Impl {
 };
 SpectralSolo::SpectralSolo(double rate,const Target& target,Output mode):impl(std::make_unique<Impl>(rate,target,mode)) {}
 SpectralSolo::~SpectralSolo()=default;
+void SpectralSolo::startAt(double seconds) { impl->origin=seconds; }
 void SpectralSolo::process(const float* left,const float* right,float* outL,float* outR) {
     impl->analyse(impl->left,left);
     impl->analyse(impl->right,right);
