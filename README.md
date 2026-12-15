@@ -52,8 +52,17 @@ Open a stereo file and wait for the local scan. **In song** counts the entries a
 - **Solo** adds a part to the group you hear. Click **Off** to remove just that part. **Mute** takes a part out of the mix. Mute as many as you like. On the same row, turning one on clears the other. Muted boxes turn grey. While any solos are active, everything outside the solo group turns grey and the solos take priority. Releasing the last solo returns to the remaining mutes. **Full mix** clears both groups. Playback choices are temporary.
 - Click a name to locate the part. Click its time to jump to a measured example. Both actions leave your solos and mutes alone. If playback is paused, press **Play** to hear the selection.
 - Double-click the name or choose **Name…** to label a part. A question mark marks a guess. **Merge…** combines several sounds, keeping their separate stereo and spectral profiles. A merged solo uses the same union as soloing those rows together. Giving two rows the same name offers **Merge**, **Keep separate** or **Cancel**.
-- Choose **Split…** to divide a part by frequency or stereo position. Both halves inherit the original solo or mute. A cut can divide the harmonics of a single instrument. Overlapping sources may still be audible together.
+- Choose **Split…** to try separating two sounds in one part. You can listen before you change anything.
 - **… → Hide part** removes a false detection. **Recover…** lists hidden rows and shows which row contains each original detection. Pick one to pull it out of a merge or reassemble its split pieces without discarding unrelated edits. Check **Other bass and low sounds** for additional low-frequency candidates when available. **Undo** and **Redo** let you compare corrections. The last 32 edits can be undone.
+
+### Try a split by ear
+
+1. Select a row in **Parts** and click **Split…**. The main song waits at your position. The editor measures up to four seconds of that part’s solo. Use **Part example** for the scan’s chosen passage or **Playhead** for the passage you were listening to.
+2. Click **Original**, **Hear A** and **Hear B** to compare the same loop without losing the beat. The percentages show how the energy of the two previews is divided. A balanced split can still be one instrument.
+3. If needed, drag the white divider. **Frequency** sends lower sounds to A and higher sounds to B. **Stereo position** divides sounds by their measured balance. Both can sit to the right of centre. The graph shows the peak frequency or average position on each side. **Reset split** returns to the starting suggestion.
+4. Choose **Keep split** to create two rows for the whole song. Both inherit the original solo or mute. **Cancel** or Escape leaves the layout untouched. **Undo** reverses a saved split.
+
+The scan groups frequencies that change together at similar stereo positions. Split looks for a quiet gap between groups in the loop and checks how their levels vary over time. If no gap stands out, it offers a more even division for listening and shows a warning. The divider stays within the range measured in the scan example so both boxes have a position. A cut can separate harmonics of one instrument or leave two overlapping instruments together.
 
 ### Save audio and edits
 

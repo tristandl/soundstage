@@ -38,6 +38,8 @@ public:
     int addRegion(int region);
     bool merge(int from,int into,juce::String alias={});
     std::optional<Cut> cuts(int i,Axis) const;
+    using Targets=std::array<stage::SpectralSolo::Target,2>;
+    Targets previewSplit(int i,Axis,float threshold) const;
     int split(int i,Axis,float threshold);
     bool canUndo() const { return !past.empty(); }
     bool canRedo() const { return !future.empty(); }
@@ -61,6 +63,8 @@ private:
     Layout groups;
     std::vector<Layout> past,future;
     int lookup(int key) const;
+    std::array<Group,2> partition(int,Axis,float) const;
+    void addTo(stage::SpectralSolo::Target&,const Group&) const;
     void checkpoint();
     static constexpr int historyLimit=32;
 };

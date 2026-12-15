@@ -227,7 +227,13 @@ void editSongParts() {
     check(map.hide(left,false) && !map.canRedo(),"Restoring a sound failed");
     check(!map.cuts(right,SongParts::Axis::frequency) && map.split(right,SongParts::Axis::frequency,123)<0,
           "A one-bin example produced an empty child");
+    const auto original=juce::JSON::toString(map.save());
+    const auto trial=map.previewSplit(left,SongParts::Axis::frequency,320);
+    check(juce::JSON::toString(map.save())==original && map.count()==2,"Listening changed the layout or undo history");
     const int second=map.split(left,SongParts::Axis::frequency,320);
+    check(trial[0].masks.front().bounds==map.target(left).masks.front().bounds &&
+          trial[1].masks.front().bounds==map.target(second).masks.front().bounds,
+          "Applied split sounds different from preview");
     check(second>=0 && map.count()==3 && map.target(second).masks[0].bounds.low==320,
           "Frequency edit did not reach the solo mask");
     auto lo=map.example(left),hi=map.example(second);
@@ -268,6 +274,12 @@ void editSongParts() {
     check(merged.masks.size()==combined.masks.size() && merged.gainDb==combined.gainDb &&
           merged.masks[0].shape==combined.masks[1].shape && merged.masks[1].pan==combined.masks[0].pan,
           "A merged solo did not preserve both original profiles");
+    const auto trialMerge=copy.previewSplit(right,SongParts::Axis::pan,0);
+    const auto child=copy.split(right,SongParts::Axis::pan,0);
+    check(child>=0 && trialMerge[0].masks.size()==2 && trialMerge[1].masks.size()==2 &&
+          trialMerge[0].masks[1].bounds==copy.target(right).masks[1].bounds &&
+          trialMerge[1].masks[0].bounds==copy.target(child).masks[0].bounds && copy.undo(),
+          "A stereo preview lost one of the merged sources or created extra undo steps");
     int recovered=copy.recover(map.source(left));
     check(recovered>=0 && copy.count()==2 && copy.name(right)=="Percussion" && copy.target(right).masks.size()==1 &&
           copy.target(recovered).masks.size()==1 && copy.undo() && copy.count()==1,

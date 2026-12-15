@@ -1,4 +1,5 @@
 #include "../src/app/PartExport.h"
+#include "../src/app/SplitPreview.h"
 #include <cmath>
 #include <iostream>
 #include <numbers>
@@ -8,6 +9,24 @@ using namespace juce;
 namespace {
 void check(bool ok,const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+void suggestions() {
+    using Axis=SongParts::Axis;
+    SplitPreview::Profile independent,harmonics,pan,narrow;
+    for (int j=0;j<40;++j) {
+        const float hit=j%2 ? 1.f : .01f;
+        independent.add(110,hit,j); independent.add(900,1.01f-hit,j);
+        harmonics.add(110,hit,j); harmonics.add(880,hit,j);
+        pan.add(.20f,hit,j); pan.add(.70f,hit,j);
+        narrow.add(.03f,hit,j); narrow.add(.04f,hit,j);
+    }
+    const auto cut=independent.suggest(Axis::frequency,{112,150,900});
+    check(cut.clear() && cut.point>200 && cut.point<550,"A clear gap between separate rhythms was missed");
+    check(!harmonics.suggest(Axis::frequency,{112,150,880}).clear(),"Synchronous harmonics looked like two instruments");
+    check(independent.suggest(Axis::frequency,{112,150,180}).point<=180,"Suggestion escaped the measured example");
+    const auto stereo=pan.suggest(Axis::pan,{.21f,.25f,.70f});
+    check(stereo.clear() && stereo.point>.3f && stereo.point<.6f,"Two sounds on the right should split on the right");
+    check(!narrow.suggest(Axis::pan,{.031f,.035f,.04f}).clear(),"Small stereo jitter looked like two parts");
 }
 void test(int length) {
     using Filter=PartExport::Filter;
@@ -45,6 +64,23 @@ void test(int length) {
     right.pan=right.passage.pan=1;
     right.shape[16]=right.passage.spectrum[16]=1;
     Filter::Target a(left),b(right);
+    Filter::Target unionMask(left);
+    unionMask.add(right,{});
+    auto clip=SplitPreview::load(open(input),rate,120.,unionMask);
+    check(clip && clip->start==0 && clip->original->getNumSamples()==length,"Short loop timing or tail");
+    auto pair=clip->render({a,b});
+    if (length>4096) {
+        check(pair.audible() && pair.powerA>pair.powerB,"Incorrect preview energy");
+        check(pair.a->getRMSLevel(0,2048,2048)>.12 && pair.b->getRMSLevel(1,2048,2048)>.08 &&
+              pair.a->getRMSLevel(1,2048,2048)<.01 && pair.b->getRMSLevel(0,2048,2048)<.01,
+              "Preview mixed up the two solo targets");
+        check(!clip->render({a,{}}).audible(),"A silent half should not be accepted");
+        const auto stereo=clip->pan.suggest(SongParts::Axis::pan,{-.9f,0,.9f});
+        check(stereo.clear() && std::abs(stereo.point)<.25f,"Stereo suggestion missed the gap between the soloed channels");
+        auto converted=SplitPreview::load(open(input),48000,-1,unionMask);
+        check(converted && converted->original->getNumSamples()==roundToInt(length*48000./rate)
+              && converted->render({a,b}).audible(),"Listening at a different output rate lost a part");
+    }
     a.gainDb=12;
     PartExport batch{{{"Snare/OH",a},{"Snare/OH",b}},dir.getChildFile("song parts"),"{\"test\":true}"};
     auto source=open(input);
@@ -80,6 +116,6 @@ void test(int length) {
 }
 }
 int main() {
-    try {test(113); test(512*15); test(512*15+39);}
+    try {suggestions(); test(113); test(512*15); test(512*15+39);}
     catch (const std::exception& e) {std::cerr<<e.what()<<'\n'; return 1;}
 }

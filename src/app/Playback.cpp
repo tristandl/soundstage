@@ -266,9 +266,48 @@ void Playback::renderOutput(float* const* out,int outputs,int offset,int first,i
         }
     }
 }
+void Playback::preview(Loop next,bool restart) {
+    const juce::ScopedLock callback(devices.getAudioCallbackLock());
+    previewing=true;
+    if (!restart && loop==next) return;
+    if (next && loop && next->getNumSamples()!=loop->getNumSamples()) restart=true;
+    previousLoop=restart ? nullptr : loop;
+    loop=std::move(next);
+    if (restart) loopPosition=0;
+    fadeSamples=fadeLeft=std::max(1,int(.008*streamRate));
+}
+void Playback::endPreview() {
+    const juce::ScopedLock callback(devices.getAudioCallbackLock());
+    previewing=false;
+    loop.reset(); previousLoop.reset();
+    loopPosition=0;
+}
+void Playback::renderPreview(float* const* out,int channels,int count) {
+    if (!loop && (!previousLoop || !fadeLeft)) return;
+    const int length=(loop ? loop : previousLoop)->getNumSamples();
+    int pos=loopPosition.load()%length;
+    for (int i=0;i<count;++i) {
+        if (!loop && !fadeLeft) break;
+        const float fade=float(fadeLeft)/fadeSamples;
+        for (int ch=0;ch<std::min(2,channels);++ch) {
+            if (!out[ch]) continue;
+            const float old=fadeLeft && previousLoop ? previousLoop->getSample(ch,pos) : 0;
+            const float next=loop ? loop->getSample(ch,pos) : 0;
+            out[ch][i]=std::lerp(next,old,fade);
+        }
+        if (fadeLeft) --fadeLeft;
+        if (++pos>=length) pos=0;
+    }
+    loopPosition=pos;
+}
+
 void Playback::audioDeviceIOCallbackWithContext(const float* const*,int,float* const* out,int outputs,
                                                 int count,const juce::AudioIODeviceCallbackContext& context) {
     for (int ch=0; ch<outputs; ++ch) if (out[ch]) juce::FloatVectorOperations::clear(out[ch],count);
+    if (previewing) {
+        if (outputAvailable && hardwareRate==streamRate) renderPreview(out,outputs,count);
+        return;
+    }
     if (!running || !primed || !outputAvailable || hardwareRate != streamRate) return;
     int a,n,b,m;
     int target=requestedMonitor.load();

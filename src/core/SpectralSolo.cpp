@@ -133,7 +133,7 @@ struct SpectralSolo::Impl {
         if (next!=slices.end()) blend(*next);
         if (next!=slices.begin()) blend(*std::prev(next));
     }
-    void mask() {
+    void mask(Contributions* selected) {
         const auto seconds=origin+(inputSamples+hop-size/2)/rate;
         inputSamples+=hop;
         for (auto& p:profiles) if (p.notes) guide(p,seconds);
@@ -157,6 +157,11 @@ struct SpectralSolo::Impl {
         }
         for (int k=1;k<size/2;++k) {
             const float weight=gain[k]>0 ? .8f*gain[k]+.1f*(gain[k-1]+gain[k+1]) : 0.f;
+            if (selected && weight>0) {
+                const float l=std::abs(left.spectrum[k]),r=std::abs(right.spectrum[k]);
+                const float pan=4/std::numbers::pi_v<float>*std::atan2(r,l)-1;
+                selected->push_back({float(k*rate/size),pan,weight*weight*(l*l+r*r)});
+            }
             for (auto* ch : {&left,&right}) {
                 ch->spectrum[k]*=mode==Output::remainder ? 1.f-weight : weight;
                 ch->spectrum[size-k]=std::conj(ch->spectrum[k]);
@@ -177,10 +182,11 @@ struct SpectralSolo::Impl {
 SpectralSolo::SpectralSolo(double rate,const Target& target,Output mode):impl(std::make_unique<Impl>(rate,target,mode)) {}
 SpectralSolo::~SpectralSolo()=default;
 void SpectralSolo::startAt(double seconds) { impl->origin=seconds; }
-void SpectralSolo::process(const float* left,const float* right,float* outL,float* outR) {
+void SpectralSolo::process(const float* left,const float* right,float* outL,float* outR,Contributions* selected) {
     impl->analyse(impl->left,left);
     impl->analyse(impl->right,right);
-    impl->mask();
+    if (selected) selected->clear();
+    impl->mask(selected);
     impl->synthesize(impl->left,outL);
     impl->synthesize(impl->right,outR);
     if (impl->mode!=Output::audition) return;

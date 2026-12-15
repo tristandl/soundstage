@@ -1,6 +1,8 @@
 #pragma once
 #include "Stage.h"
 
+class Playback;
+
 // The list order depends only on the song and explicit edits. Playback
 // changes the meter and selection, never the position of a row.
 class PartsPanel final : public juce::Component {
@@ -15,7 +17,7 @@ public:
     bool showingAll() const { return all.getToggleState(); }
     void resized() override;
     void paint(juce::Graphics&) override;
-    static void splitDialog(juce::Component&,const SongParts&,int,
+    static void splitDialog(juce::Component&,Playback&,const SongParts&,int,
                             std::function<void(SongParts::Axis,float)>);
 private:
     struct Row;

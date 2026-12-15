@@ -12,62 +12,6 @@ String stamp(double s) {
     const int seconds=int(s);
     return String(seconds/60)+":"+String(seconds%60).paddedLeft('0',2);
 }
-class SplitEditor final : public Component {
-public:
-    using Axis=SongParts::Axis;
-    SplitEditor(const SongParts& model,int slot,std::function<void(Axis,float)> fn)
-        : frequency(model.cuts(slot,Axis::frequency)),pan(model.cuts(slot,Axis::pan)),commit(std::move(fn)) {
-        title="Split "+model.name(slot);
-        for (auto* child : std::initializer_list<Component*>{&mode,&boundary,&cancel,&apply}) addAndMakeVisible(*child);
-        mode.addItem("Frequency",1); mode.addItem("Stereo position",2);
-        mode.setItemEnabled(1,bool(frequency)); mode.setItemEnabled(2,bool(pan));
-        mode.setScrollWheelEnabled(false);
-        mode.setSelectedId(frequency ? 1 : 2,dontSendNotification);
-        mode.onChange=[this]{setAxis();};
-        boundary.setTextBoxStyle(Slider::NoTextBox,false,0,0);
-        boundary.setScrollWheelEnabled(false);
-        boundary.setName("Split point");
-        boundary.onValueChange=[this]{repaint();};
-        cancel.onClick=[this]{close();};
-        apply.onClick=[this]{commit(axis(),float(boundary.getValue())); close();};
-        setAxis(); setSize(396,232);
-    }
-    void paint(Graphics& g) override {
-        ink::text(g,title,{18,10,360,27},18,ink::paper,Justification::centredLeft,true);
-        ink::text(g,"Divide by",{18,45,87,30},14,ink::muted);
-        const auto value=float(boundary.getValue());
-        const bool hz=axis()==Axis::frequency;
-        const auto frequencyText=[](float v){return String(roundToInt(v))+" Hz";};
-        const auto panText=[](float v) {
-            return String(roundToInt(std::abs(v)*1000)/10.,1)+"% "+(v<0?"left":"right");
-        };
-        ink::text(g,hz ? "Low" : "Left",{20,85,95,24},14,ink::muted);
-        ink::text(g,hz ? frequencyText(value) : panText(value),{113,85,170,24},16,ink::mint,Justification::centred,true);
-        ink::text(g,hz ? "High" : "Right",{285,85,90,24},14,ink::muted,Justification::centredRight);
-        ink::text(g,"Each side gets a separate box, name and solo.",{18,147,368,24},14,ink::paper);
-    }
-    void resized() override {
-        mode.setBounds(105,45,270,30); boundary.setBounds(12,108,372,34);
-        cancel.setBounds(179,184,85,31); apply.setBounds(270,184,106,31);
-    }
-private:
-    std::optional<SongParts::Cut> frequency,pan;
-    std::function<void(Axis,float)> commit;
-    String title;
-    ComboBox mode;
-    Slider boundary;
-    TextButton apply{"Split part"},cancel{"Cancel"};
-    Axis axis() const { return mode.getSelectedId()==1 ? Axis::frequency : Axis::pan; }
-    void setAxis() {
-        auto cut=axis()==Axis::frequency ? frequency : pan;
-        if (!cut) return;
-        boundary.setRange(cut->low,cut->high);
-        boundary.setSkewFactorFromMidPoint(cut->mid);
-        boundary.setValue(cut->mid,dontSendNotification);
-        repaint();
-    }
-    void close() { if (auto* w=findParentComponentOfClass<DialogWindow>()) w->exitModalState(); }
-};
 }
 
 struct PartsPanel::Row final : public Component,public SettableTooltipClient {
@@ -338,16 +282,4 @@ void PartsPanel::chooseOther(Component& anchor) {
             if (safe && id && revision==safe->generation)
                 safe->action(Action::merge,from,id-1);
         });
-}
-void PartsPanel::splitDialog(Component& owner,const SongParts& parts,int slot,std::function<void(SongParts::Axis,float)> commit) {
-    if (!parts.cuts(slot,SongParts::Axis::frequency) && !parts.cuts(slot,SongParts::Axis::pan)) {
-        AlertWindow::showMessageBoxAsync(AlertWindow::InfoIcon,"No clear split",
-            "This example has too little frequency or stereo separation to divide it.");
-        return;
-    }
-    DialogWindow::LaunchOptions window;
-    window.dialogTitle="Split part"; window.dialogBackgroundColour=ink::panel;
-    window.content.setOwned(new SplitEditor(parts,slot,std::move(commit)));
-    window.componentToCentreAround=&owner; window.useNativeTitleBar=true; window.resizable=false;
-    window.launchAsync();
 }

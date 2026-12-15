@@ -42,7 +42,10 @@ public:
 
     // Each call consumes and emits one stereo hop. Supply zeroes for the
     // final three hops to emit the complete tail.
-    void process(const float* left,const float* right,float* outL,float* outR);
+    // The split editor can inspect the power of the selected stereo bins
+    // before synthesis and listening gain. Other callers collect nothing.
+    void process(const float* left,const float* right,float* outL,float* outR,
+                 Contributions* selected=nullptr);
 
 private:
     struct Impl;

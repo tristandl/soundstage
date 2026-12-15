@@ -198,12 +198,10 @@ std::optional<SongParts::Cut> SongParts::cuts(int i,Axis axis) const {
     const float mid=std::clamp((lower+upper)*.5f,std::lerp(a,b,.1f),std::lerp(a,b,.9f));
     return Cut{std::nextafter(a,b),mid,b};
 }
-int SongParts::split(int i,Axis axis,float threshold) {
-    const auto cut=cuts(i,axis);
-    if (!cut || !std::isfinite(threshold) || threshold<cut->low || threshold>cut->high) return -1;
+std::array<SongParts::Group,2> SongParts::partition(int i,Axis axis,float threshold) const {
     const bool hz=axis==Axis::frequency;
     const auto prefix=name(i);
-    Group lo{prefix+(hz ? " low" : " left")},hi{prefix+(hz ? " high" : " right")};
+    Group lo{prefix+(hz ? " low" : " A")},hi{prefix+(hz ? " high" : " B")};
     for (auto piece:groups[size_t(i)].pieces) {
         auto lower=piece,upper=piece;
         auto& end=hz ? lower.bounds.high : lower.bounds.right;
@@ -213,6 +211,23 @@ int SongParts::split(int i,Axis axis,float threshold) {
         end=begin=threshold;
         lo.pieces.push_back(lower); hi.pieces.push_back(upper);
     }
+    return {std::move(lo),std::move(hi)};
+}
+void SongParts::addTo(stage::SpectralSolo::Target& target,const Group& group) const {
+    for (auto piece:group.pieces)
+        if (auto* r=raw.passage(lookup(piece.key))) target.add(*r,piece.bounds);
+}
+SongParts::Targets SongParts::previewSplit(int i,Axis axis,float threshold) const {
+    Targets pair;
+    if (!visible(i)) return pair;
+    const auto children=partition(i,axis,threshold);
+    for (size_t side=0;side<2;++side) addTo(pair[side],children[side]);
+    return pair;
+}
+int SongParts::split(int i,Axis axis,float threshold) {
+    const auto cut=cuts(i,axis);
+    if (!cut || !std::isfinite(threshold) || threshold<cut->low || threshold>cut->high) return -1;
+    auto [lo,hi]=partition(i,axis,threshold);
     checkpoint();
     groups[size_t(i)]=std::move(lo);
     groups.push_back(std::move(hi));
@@ -224,11 +239,7 @@ stage::SpectralSolo::Target SongParts::target(int i) const {
 }
 stage::SpectralSolo::Target SongParts::target(const std::set<int>& slots) const {
     stage::SpectralSolo::Target result;
-    for (int i:slots) {
-        if (!visible(i)) continue;
-        for (auto piece:groups[size_t(i)].pieces)
-            if (auto* r=raw.passage(lookup(piece.key))) result.add(*r,piece.bounds);
-    }
+    for (int i:slots) if (visible(i)) addTo(result,groups[size_t(i)]);
     return result;
 }
 

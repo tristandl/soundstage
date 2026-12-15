@@ -962,7 +962,7 @@ private:
                 mergeParts(i,other);
                 break;
             case Action::split:
-                PartsPanel::splitDialog(*this,map,i,
+                PartsPanel::splitDialog(*this,player,map,i,
                     [safe=Component::SafePointer<MainView>(this),rev=revision,i](SongParts::Axis axis,float cut) {
                         if (!safe || rev!=safe->revision) return;
                         int second=safe->stage.songParts.split(i,axis,cut);

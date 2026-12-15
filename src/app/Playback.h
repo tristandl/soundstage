@@ -43,6 +43,13 @@ public:
     void listenToPart(const stage::SpectralSolo::Target&,bool mute=false);
     bool monitoringParts() const { return requestedMonitor.load()>=firstSolo; }
     bool soloing() const { return monitoringParts() && !mutedMix; }
+    // The split editor holds the main transport in place, even when its
+    // own loop is paused. Buffers are replaced under the callback lock.
+    using Loop=std::shared_ptr<const juce::AudioBuffer<float>>;
+    void preview(Loop,bool restart=false);
+    void endPreview();
+    int previewPosition() const { return loopPosition.load(); }
+    double previewRate() const { return streamRate; }
     double monitorRate() const { return std::min(fileRate,streamRate); }
     void percussionHistory(std::vector<stage::PercussionPoint>&,std::int64_t pictureSample) const;
     double analysisMs() const { return costMs.load(); }
@@ -61,6 +68,12 @@ private:
                                           const juce::AudioIODeviceCallbackContext&) override;
     void audioDeviceAboutToStart(juce::AudioIODevice*) override;
     void audioDeviceStopped() override;
+
+    bool previewing{};
+    Loop loop,previousLoop;
+    int fadeSamples{},fadeLeft{};
+    std::atomic<int> loopPosition{};
+    void renderPreview(float* const*,int,int);
 
     juce::AudioFormatManager formats;
     juce::AudioDeviceManager devices;
