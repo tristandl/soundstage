@@ -17,9 +17,9 @@ public:
     struct Match { int index=-1; float score{}; };
     void resolve(const stage::SongIndex&,const std::vector<Prompt>&);
     Match match(const stage::Object&,const stage::SongIndex&,std::int64_t sample) const;
+    int foundCount() const { return int(matches.size()); }
     const std::vector<Finding>& findings() const { return results; }
 private:
-    struct Association { int part,region; float score; };
-    std::vector<Association> associations;
+    std::vector<int> matches;
     std::vector<Finding> results;
 };

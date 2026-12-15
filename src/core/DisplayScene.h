@@ -7,9 +7,12 @@ struct SceneSettings {
     float holdSeconds = 1.5f;
     float motionSeconds = 0.32f; // exponential time constant
     int objectLimit() const;
+    int partLimit(int found) const;
     float admissionDb() const;
     bool operator==(const SceneSettings&) const = default;
 };
+
+Object smoothObject(const Object& old,const Object& measured,float amount);
 
 // A listening view over timestamped analysis frames. Advance on the audio
 // clock, including during seek pre-roll. A paused clock freezes the scene.

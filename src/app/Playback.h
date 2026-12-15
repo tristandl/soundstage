@@ -36,6 +36,7 @@ public:
     stage::Frame scene(const stage::SceneSettings&, double trimMs=0);
     uint64_t trackGeneration() const { return sceneGeneration; }
     bool hasDeviceTimestamp() const { return timestamped.load(); }
+    bool preparingScene() const { return preparing; }
     double frameAgeMs() const { return sceneAge; }
     void listenToBand(int band,int channel);
     void listenToPart(const stage::SpectralSolo::Target&);
@@ -103,6 +104,7 @@ private:
     double sceneAge{};
     juce::int64 viewStart{};
     bool sceneResetPending{};
+    bool preparing=false;
     static constexpr double historySeconds = 5.5; // 4 s hold plus signed trim and analysis reserve
     // The owner joins before rebasing the file clock or releasing the readers.
     struct Worker {

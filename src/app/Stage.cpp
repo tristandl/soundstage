@@ -14,7 +14,9 @@ juce::String frequency(float hz) {
     return hz >= 1000 ? juce::String(hz/1000,hz < 10000 ? 1 : 0) + " kHz" : juce::String(juce::roundToInt(hz))+" Hz";
 }
 juce::Colour colour(int id) {
-    constexpr std::array<juce::uint32,6> palette{0xff91dbcd,0xffedbd79,0xff9cb7f2,0xffc4a9eb,0xff7ed0e2,0xffefb7a1};
+    constexpr std::array<juce::uint32,12> palette{
+        0xff91dbcd,0xffedbd79,0xff9cb7f2,0xffc4a9eb,0xff7ed0e2,0xffefb7a1,
+        0xfff69fb7,0xffc5d68b,0xff80bedd,0xffe4cf9b,0xffa2e4ad,0xffdfa9dc};
     return juce::Colour(palette[size_t(id-1)%palette.size()]);
 }
 }
@@ -277,7 +279,6 @@ void Stage::paint(juce::Graphics& g) {
         juce::Graphics::ScopedSaveState save(g);
         g.reduceClipRegion(floor);
         for (const auto& glyph : glyphs) {
-            if (mapping.stableParts && glyph.object->releasing) continue;
             const auto& bar=glyph.bar;
             const float scale=1-glyph.depth*mapping.perspective;
             const float shadowH=scale*(5.f+8.f*std::sin(pitch));
@@ -304,7 +305,7 @@ void Stage::paint(juce::Graphics& g) {
     if (!order.empty()) {
         const auto core=mapping.customHeight ? juce::String("Solid  custom height")
             : "Solid  "+juce::String(juce::roundToInt(coverage*100))+"% energy";
-        const auto key=core+"     Bands  quieter energy"+(mapping.stableParts ? "     Outline  no recent match" : levelView ? "" : "     Whiskers  stereo extent");
+        const auto key=core+"     Bands  quieter energy"+(levelView ? "" : "     Whiskers  stereo extent");
         ink::text(g,key,{x0,4,w,19},11,ink::muted);
     }
     hits.clear();
@@ -322,12 +323,6 @@ void Stage::paint(juce::Graphics& g) {
             const auto edge=ink::paper.withAlpha(.65f*o.presence);
             for (const auto x : {bracket.getX(),bracket.getRight()})
                 line({x,bracket.getCentreY()-3},{x,bracket.getCentreY()+3},edge);
-        }
-        if (mapping.stableParts && o.releasing) {
-            g.setColour(c.withAlpha(.45f));
-            g.drawRoundedRectangle(bar,2,1.f);
-            juce::Path hit; hit.addRectangle(bar.expanded(3)); hits.emplace_back(o.id,std::move(hit));
-            continue;
         }
         if (!levelView && glyph.extentRight-glyph.extentLeft>bar.getWidth()+2) {
             const float y=std::clamp(glyph.balance.y,bar.getY(),bar.getBottom());
@@ -403,7 +398,7 @@ void Stage::paint(juce::Graphics& g) {
         const int match=glyph.match.index;
         juce::String name;
         if (mapping.labelMode==2) name="Part "+juce::String(o.id);
-        else if (match>=0 && labelTracks[size_t(match)]==o.id) name=parts.name(match)+(glyph.match.confirmed ? "" : "?");
+        else if (match>=0 && labelTracks[size_t(match)]==o.id) name=glyph.match.confirmed ? parts.name(match) : parts.label(match);
         else if (match<0 && o.trebleSide) name=o.trebleSide<0 ? "L treble" : "R treble";
         else name="#"+juce::String(o.id);
         const float tw=std::min(w,12.f+7.f*name.length());
@@ -412,7 +407,7 @@ void Stage::paint(juce::Graphics& g) {
             Rect box(x,std::clamp(glyph.bar.getY()-16+shift,y0,y1-17),tw,17);
             if (std::any_of(tags.begin(),tags.end(),[&](Rect r){return r.expanded(2).intersects(box);})) continue;
             const auto tint=ink::colour(o.id);
-            const float alpha=mapping.stableParts && o.releasing ? .62f : .85f*o.presence;
+            const float alpha=.85f*o.presence;
             const auto anchor=Point(glyph.balance.x,std::clamp(glyph.balance.y,glyph.bar.getY(),glyph.bar.getBottom()));
             line(anchor,box.getConstrainedPoint(anchor),tint.withAlpha(.55f*alpha));
             g.setColour(ink::background.withAlpha(alpha)); g.fillRoundedRectangle(box,3);
@@ -422,30 +417,32 @@ void Stage::paint(juce::Graphics& g) {
             break;
         }
     };
-    for (auto it=glyphs.rbegin();it!=glyphs.rend();++it) if (it->object->id==selection) paintLabel(*it);
-    for (auto it=glyphs.rbegin();it!=glyphs.rend();++it) if (it->object->id!=selection) paintLabel(*it);
     if (pinned && (!plane || mapping.energyLayer!=2)) {
         const float depth=mappedDepth(*pinned);
         const float z=perspective ? std::clamp(depth-.055f,0.f,.89f) : depth;
         auto anchor=partPoint(pinned->pan,mapping.peakCentre?pinned->peakHz:pinned->centreHz,z);
         const bool missing=std::none_of(order.begin(),order.end(),[&](auto* o){return o->id==pinned->id;});
-        const bool held=missing || pinned->releasing;
+        const bool held=missing || (pinned->releasing && pinned->presence<1);
         juce::String label="Part "+juce::String(pinned->id);
         const auto match=labelFor(*pinned);
         if (mapping.labelMode==1 && match.index>=0)
-            label=parts.name(match.index)+(match.confirmed ? "  " : "?  ")+label;
-        if (following.isNotEmpty()) label=following+"?";
-        if (mapping.stableParts && mapping.labelMode==1 && match.index>=0) label=parts.name(match.index)+"?";
-        if (held) label+=mapping.stableParts ? "  quiet" : missing ? "  last seen" : "  held";
+            label=(match.confirmed ? parts.name(match.index) : parts.label(match.index))+"  "+label;
+        if (following.isNotEmpty()) label=following;
+        if (mapping.stableParts && mapping.labelMode==1 && match.index>=0) label=parts.label(match.index);
+        if (held) label+=missing ? "  last seen" : "  fading";
         const float tagWidth=std::min(w,16+label.length()*7.f);
         auto tag=juce::Rectangle<float>(std::clamp(anchor.x+12,x0,x1-tagWidth),
                                        std::clamp(anchor.y-27,y0,y1-21),tagWidth,20);
+        tags.push_back(tag);
+        juce::Path hit; hit.addRectangle(tag); hits.emplace_back(pinned->id,std::move(hit));
         auto colour=held ? ink::muted : ink::colour(pinned->id);
         line(anchor,{std::clamp(anchor.x,tag.getX(),tag.getRight()),tag.getBottom()},colour);
         g.setColour(ink::background); g.fillRoundedRectangle(tag,3);
         g.setColour(colour); g.drawEllipse(anchor.x-3,anchor.y-3,6,6,1);
         ink::text(g,label,tag.reduced(4,0),12,colour,juce::Justification::centred);
     }
+    for (auto it=glyphs.rbegin();it!=glyphs.rend();++it) if (it->object->id==selection) paintLabel(*it);
+    for (auto it=glyphs.rbegin();it!=glyphs.rend();++it) if (it->object->id!=selection) paintLabel(*it);
     g.setColour(ink::line); g.drawRoundedRectangle(area.reduced(.5f),9,1);
 }
 void Stage::mouseDown(const juce::MouseEvent& e) {

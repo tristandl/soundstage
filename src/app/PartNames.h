@@ -15,8 +15,13 @@ public:
     const auto& findings() const { return suggestions.findings(); }
     const stage::SongRegion* passage(int part) const;
     juce::StringArray names() const;
-    int size() const { return int(parts.size()); }
-    const juce::String& name(int i) const { return parts.at(size_t(i)).name; }
+    int nameCount() const { return int(parts.size()); }
+    int size() const { return nameCount()+discovered.size(); }
+    int foundCount() const { return suggestions.foundCount(); }
+    const juce::String& name(int i) const {
+        return i<nameCount() ? parts.at(size_t(i)).name : discovered[i-nameCount()];
+    }
+    juce::String label(int i) const { return name(i)+(i<nameCount() ? "?" : ""); }
     void edit(const juce::String& text);
     void assign(juce::String name, const stage::Object&, bool bindTrack);
     void clearTrackIds();
@@ -43,5 +48,6 @@ private:
     std::vector<Entry> parts;
     std::shared_ptr<const stage::SongIndex> index;
     SongSuggestions suggestions;
+    juce::StringArray discovered;
     void resolve();
 };
