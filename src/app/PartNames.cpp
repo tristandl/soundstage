@@ -7,12 +7,13 @@ using namespace juce;
 
 PartNames::PartNames() {
     for (const auto* name:stage::instrumentNames) parts.push_back({name,familyFor(name)});
+    parts.push_back({"Horns"});
 }
 void PartNames::useSong(std::shared_ptr<const stage::SongIndex> song) {
     index=std::move(song); resolve();
 }
 void PartNames::resolve() {
-    suggestions={};
+    suggestions={}; discovered.clear();
     if (!index) return;
     std::vector<SongSuggestions::Prompt> prompts;
     for (const auto& p:parts) {
@@ -21,6 +22,12 @@ void PartNames::resolve() {
         prompts.push_back(std::move(prompt));
     }
     suggestions.resolve(*index,prompts);
+    for (int i=nameCount();i<int(findings().size());++i) {
+        const auto& r=*passage(i);
+        const String side=r.pan<-.15f ? "L" : r.pan>.15f ? "R" : "C";
+        const auto band=r.hz>=1000 ? String(r.hz/1000,1)+"k" : String(roundToInt(r.hz))+" Hz";
+        discovered.add(side+" "+band);
+    }
 }
 const stage::SongRegion* PartNames::passage(int part) const {
     if (!index || part<0 || part>=int(findings().size())) return nullptr;
@@ -65,7 +72,7 @@ void PartNames::assign(String name,const stage::Object& o,bool bindTrack) {
     name=name.trim();
     if (name.isEmpty()) return;
     int index=-1;
-    for (int i=0;i<size();++i) {
+    for (int i=0;i<nameCount();++i) {
         auto& entry=parts[size_t(i)];
         if (entry.name.equalsIgnoreCase(name)) index=i;
         else if (bindTrack && entry.track==o.id) {
@@ -73,7 +80,7 @@ void PartNames::assign(String name,const stage::Object& o,bool bindTrack) {
             entry.example.reset();
         }
     }
-    if (index<0) { index=size(); parts.push_back({name,familyFor(name)}); }
+    if (index<0) { index=nameCount(); parts.push_back({name,familyFor(name)}); }
     auto& entry=parts[size_t(index)];
     if (auto sample=exampleFor(o)) entry.example=sample;
     entry.track=bindTrack ? o.id : 0; resolve();
@@ -91,7 +98,7 @@ PartNames::Match PartNames::match(const stage::Object& o,std::int64_t when) cons
     std::optional<Example> sample;
     Match learned;
     float second=0;
-    for (int i=0;i<size();++i) {
+    for (int i=0;i<nameCount();++i) {
         const auto& p=parts[size_t(i)];
         if (o.id>0 && p.track==o.id) return {i,1,true};
         if (!p.example) {

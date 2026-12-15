@@ -4,7 +4,7 @@
 #include <initializer_list>
 
 namespace {
-enum class Sound {unknown,kick,snare,shaker,bass,drum,organ,voice,bell,hat,guitar,piano};
+enum class Sound {unknown,kick,snare,shaker,bass,drum,organ,voice,bell,hat,guitar,piano,horns};
 struct Description { Sound sound{}; int pitch{},side{}; };
 Description describe(juce::String name) {
     auto words=juce::StringArray::fromTokens(name.toLowerCase()," -_/(),.0123456789",{});
@@ -20,6 +20,7 @@ Description describe(juce::String name) {
     else if (has({"hihat","hat","hats","cymbal","cymbals","ride","crash"})) d.sound=Sound::hat;
     else if (has({"bell","cowbell","agogo","agogô","triangle"})) d.sound=Sound::bell;
     else if (has({"bass","sub","bassline"})) d.sound=Sound::bass;
+    else if (has({"horn","horns","brass","trumpet","trumpets","trombone","sax","saxophone"})) d.sound=Sound::horns;
     else if (has({"vocal","vocals","vox","voice","singer","singing","choir","harmonies"})) d.sound=Sound::voice;
     else if (has({"guitar","guitars"})) d.sound=Sound::guitar;
     else if (has({"piano","rhodes","clavinet"})) d.sound=Sound::piano;
@@ -39,6 +40,18 @@ float evidence(Sound kind,const stage::SongRegion& r) {
     const float spread=unit(r.bandwidth/.85f);
     const float impulse=unit(r.movement*2.8f);
     const float harmonic=std::max(r.tonal,unit(r.voiced*2.5f));
+    // Use the resolved partials and their distribution for pitched families.
+    // A loud drum in the same register should not turn a horn suggestion on.
+    if (r.texture==stage::Texture::bassNote)
+        return kind==Sound::bass ? .65f+.25f*q[3]+.1f*r.sustain : 0;
+    if (r.texture==stage::Texture::bright) {
+        if (kind==Sound::horns) return .50f+.24f*spread+.15f*bandFit(r.hz,1200,2.5f)+.11f*r.sustain;
+        if (kind!=Sound::voice && kind!=Sound::guitar && kind!=Sound::piano) return 0;
+    }
+    if (r.texture==stage::Texture::mellow) {
+        if (kind==Sound::organ) return .53f+.27f*r.sustain+.15f*bandFit(r.hz,460,2.5f);
+        if (kind!=Sound::voice && kind!=Sound::guitar && kind!=Sound::piano) return 0;
+    }
     switch(kind) {
         case Sound::kick: return bass*(.72f*q[0]+.28f*impulse)*(.4f+.6f*bandFit(r.hz,75,1.8f));
         case Sound::snare: return .73f*q[1]+.27f*bandFit(r.hz,1500,2.f)*impulse*(1-.6f*harmonic);
@@ -62,63 +75,143 @@ float namedFit(const SongSuggestions::Prompt& prompt,const Description& d,const 
         return unit((similarity-.68f)/.32f);
     }
     float score=evidence(d.sound,r);
-    const float pivot=d.sound==Sound::drum ? 430.f : d.sound==Sound::bass ? 100.f : 900.f;
+    float pivot=900.f;
+    if (d.sound==Sound::drum) pivot=430.f;
+    if (d.sound==Sound::bass) pivot=100.f;
     if (d.pitch) score*=unit(.72f+.45f*d.pitch*std::log2(r.hz/pivot));
     if (d.side) score*=unit(.58f+1.65f*d.side*r.pan);
     return score;
 }
+
+// Merge neighbouring masks and likely partials with coincident attacks.
+// Well-separated left and right sounds can play exactly the same rhythm.
+bool sameSource(const stage::SongRegion& a,const stage::SongRegion& b) {
+    if (a.texture!=b.texture) return false;
+    const float pan=std::abs(a.pan-b.pan);
+    if (pan>.48f) return false;
+    const float distance=std::abs(std::log2(a.hz/b.hz));
+    if (distance<.78f && pan<.37f) return true;
+    const float ratio=std::exp2(distance);
+    const bool partial=ratio<8.1f && std::abs(ratio-std::round(ratio))<.08f*ratio;
+    if (distance>1.15f && (!partial || pan>.19f)) return false;
+    const auto count=std::min(a.envelope.size(),b.envelope.size());
+    float sum=0,aa=0,bb=0;
+    for (size_t i=1;i<count;++i) {
+        const float x=std::max(0.f,a.envelope[i]-a.envelope[i-1]);
+        const float y=std::max(0.f,b.envelope[i]-b.envelope[i-1]);
+        sum+=x*y; aa+=x*x; bb+=y*y;
+    }
+    return sum>.62f*std::sqrt(aa*bb);
+}
+
+float discoveryScore(const stage::SongRegion& r,float loudest) {
+    if (!r.rhythmicPassages.empty() || r.hz<35 || r.seconds<.6f) return 0;
+    // High percussion is often buried in absolute level even when it is
+    // prominent in the upper register.
+    const float trebleLift=10.f*unit(std::log2(r.hz/1800.f));
+    const float prominence=unit(1+(r.meanDb+trebleLift-loudest)/35.f);
+    const float duration=unit(std::log1p(r.seconds)/std::log(25.f));
+    const float definition=unit((r.consistency-.48f)/.46f);
+    return .43f*prominence+.24f*duration+.23f*definition+.1f*r.passage.coherence;
+}
+
+float fitAt(const stage::Object& o,const stage::BandPowers& shape,const stage::SongRegion& r,
+            std::int64_t sample) {
+    const float pan=std::abs(o.pan-r.pan);
+    const auto& spans=r.phrases.empty() ? r.rhythmicPassages : r.phrases;
+    if (pan>.32f || o.rmsDbfs<r.meanDb-(r.phrases.empty() ? 9.f : 6.f)) return 0;
+    if (sample>=0 && !spans.empty()) {
+        const auto it=std::lower_bound(spans.begin(),spans.end(),sample,
+            [](const auto& range,auto t){return range.end<=t;});
+        if (it==spans.end() || sample<it->begin) return 0;
+    }
+    const float distance=std::abs(std::log2(std::max(20.f,o.centreHz)/r.hz));
+    const float overlap=stage::shapeSimilarity(shape,r.shape);
+    if (r.texture!=stage::Texture::general) {
+        // A new note may have little overlap with the previous fundamental.
+        return .81f+.19f*overlap-.48f*pan-.055f*distance;
+    }
+    if (distance>.82f) return 0;
+    return overlap-.46f*pan-.12f*distance;
+}
 }
 void SongSuggestions::resolve(const stage::SongIndex& index,const std::vector<Prompt>& prompts) {
-    results.assign(prompts.size(),{}); associations.clear();
+    results.assign(prompts.size(),{}); matches.clear();
     std::vector<Description> descriptions;
     for (const auto& p:prompts) descriptions.push_back(describe(p.name));
     for (size_t i=0;i<prompts.size();++i)
         results[i].status=descriptions[i].sound==Sound::unknown && !prompts[i].example
             ? "Unrecognised name" : "No clear match";
+    float loudest=-120;
+    for (const auto& r:index.regions) loudest=std::max(loudest,r.meanDb);
+    std::vector<Finding> other;
     for (size_t j=0;j<index.regions.size();++j) {
         const auto& r=index.regions[j];
+        const auto shape=stage::spectralShape(r.passage);
+        if (fitAt(r.passage,shape,r,r.sample)<.70f) continue;
+        const float score=discoveryScore(r,loudest);
+        if (score>=.62f) other.push_back({int(j),score,{}});
         float first=0,second=0; int winner=-1;
         for (size_t i=0;i<prompts.size();++i) {
             const float fit=namedFit(prompts[i],descriptions[i],r);
             if (fit>first) { second=first; first=fit; winner=int(i); }
             else second=std::max(second,fit);
         }
-        // Recurrence alone cannot distinguish two names for the same acoustic family.
         if (winner<0 || first<.49f || first-second<.065f) continue;
         const float support=unit(std::log1p(r.seconds)/std::log(9.f));
-        const float score=first*(.85f+.15f*support);
-        if (score<.47f) continue;
+        const float relative=unit(1+(r.meanDb-loudest)/32.f);
+        const float merit=first*(.85f+.15f*support)*(.78f+.22f*relative);
         auto& best=results[size_t(winner)];
-        if (score>best.score) best={int(j),score,"Possible match"};
-        associations.push_back({winner,int(j),score});
+        if (merit>=.44f && merit>best.score) best={int(j),merit,"Possible match"};
     }
-    std::erase_if(associations,[&](const auto& a){return a.score+.16f<results[size_t(a.part)].score;});
-    for (auto& f:results) if (f.region>=0) f={-1,0,"No clear passage"};
-    for (const auto& a:associations) {
-        auto& f=results[size_t(a.part)]; const auto& r=index.regions[size_t(a.region)];
-        if (a.score>f.score && match(r.passage,index,r.sample).index==a.part)
-            f={a.region,a.score,"Possible match"};
+    for (size_t i=0;i<results.size();++i)
+        if (results[i].region>=0) matches.push_back(int(i));
+
+    // Keep useful sounds the vocabulary cannot explain. They retain their
+    // own stereo/frequency descriptions until the listener assigns a name.
+    std::stable_sort(other.begin(),other.end(),[](const auto& a,const auto& b){return a.score>b.score;});
+    for (const auto& candidate:other) {
+        const auto& region=index.regions[size_t(candidate.region)];
+        const bool duplicate=std::any_of(matches.begin(),matches.end(),[&](int i){
+            const auto& existing=index.regions[size_t(results[size_t(i)].region)];
+            return sameSource(region,existing);
+        });
+        if (duplicate) continue;
+        matches.push_back(int(results.size()));
+        results.push_back(candidate);
     }
+    // Two different names can point to very similar sounds. A result must
+    // still be identifiable at its own passage once all competitors are known.
+    std::vector<int> ambiguous;
+    for (int i:matches) {
+        const auto& f=results[size_t(i)];
+        const auto& r=index.regions[size_t(f.region)];
+        if (match(r.passage,index,r.sample).index!=i) ambiguous.push_back(i);
+    }
+    if (ambiguous.empty()) return;
+    matches.clear();
+    for (int i:ambiguous) results[size_t(i)]={-1,0,"No clear match"};
+    results.erase(std::remove_if(results.begin()+prompts.size(),results.end(),
+        [](const auto& f){return f.region<0;}),results.end());
+    for (size_t i=0;i<results.size();++i)
+        if (results[i].region>=0) matches.push_back(int(i));
 }
+
 SongSuggestions::Match SongSuggestions::match(const stage::Object& o,const stage::SongIndex& index,std::int64_t sample) const {
     const auto shape=stage::spectralShape(o);
+    const auto texture=stage::textureOf(o);
     Match best,runner;
-    for (const auto& a:associations) {
-        const auto& r=index.regions[size_t(a.region)];
-        const float octaves=std::abs(std::log2(std::max(20.f,o.centreHz)/r.hz));
-        if (octaves>.92f || std::abs(r.pan-o.pan)>.48f) continue;
-        if (sample>=0 && !r.rhythmicPassages.empty()) {
-            const auto it=std::lower_bound(r.rhythmicPassages.begin(),r.rhythmicPassages.end(),sample,
-                [](const auto& range,auto t){return range.end<=t;});
-            if (it==r.rhythmicPassages.end() || sample<it->begin) continue;
-        }
-        const float fit=stage::shapeSimilarity(shape,r.shape)-.24f*std::abs(r.pan-o.pan)-.12f*octaves;
-        if (fit<.72f) continue;
-        const float score=.74f*fit+.26f*a.score;
+    for (const int i:matches) {
+        const auto& f=results[size_t(i)];
+        const auto& r=index.regions[size_t(f.region)];
+        if (r.texture!=texture) continue;
+        const float fit=fitAt(o,shape,r,sample);
+        if (fit<.70f) continue;
+        const float score=.85f*fit+.15f*f.score;
         if (score>best.score) {
-            if (a.part!=best.index) runner=best;
-            best={a.part,score};
-        } else if (a.part!=best.index && score>runner.score) runner={a.part,score};
+            runner=best;
+            best={i,score};
+        } else if (score>runner.score) runner={i,score};
     }
-    return best.score>=.70f && best.score-runner.score>.035f ? best : Match{};
+    return best.score-runner.score>.025f ? best : Match{};
 }

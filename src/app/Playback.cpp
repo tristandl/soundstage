@@ -251,7 +251,9 @@ void Playback::startAnalysis(double seconds) {
         int hop = initial.hop();
         const auto historyHops = juce::int64(std::ceil((historySeconds+.5)*fileRate/hop));
         auto warmupStart = [&](juce::int64 end) {
-            return end - std::min(historyHops+1,end/hop+1)*hop;
+            // Retain the scan's hop grid after seeking so short transients
+            // and harmonic stacks are measured in the same FFT windows.
+            return std::max<juce::int64>(0,end/hop-historyHops-1)*hop;
         };
         juce::int64 cursor = warmupStart(target);
         auto engine = std::make_unique<stage::Analyser>(fileRate,cfg,cursor);
@@ -277,10 +279,8 @@ void Playback::startAnalysis(double seconds) {
             if (cursor > latest) { std::this_thread::sleep_for(3ms); continue; }
             auto start = std::chrono::steady_clock::now();
             buf.clear();
-            int offset = int(std::clamp<juce::int64>(-cursor,0,hop));
-            auto first = std::max<juce::int64>(0,cursor);
-            int count = int(std::clamp<juce::int64>(fileLength-first,0,hop-offset));
-            if (count) reader->read(&buf,offset,count,first,true,true);
+            int count = int(std::clamp<juce::int64>(fileLength-cursor,0,hop));
+            if (count) reader->read(&buf,0,count,cursor,true,true);
             auto f = engine->push(buf.getReadPointer(0),buf.getReadPointer(1));
             cursor += hop;
             if (f && f->energySample >= 0 && !queuedEnd) {
@@ -325,7 +325,8 @@ stage::Frame Playback::scene(const stage::SceneSettings& settings,double trimMs)
         recent.pop_front(); rendered.pop_front();
     }
     sceneAge=0;
-    if (rendered.empty() || rendered.back().sample<firstVisible) return {};
+    preparing=rendered.empty() || rendered.back().sample<firstVisible;
+    if (preparing) return {};
     auto next=std::upper_bound(rendered.begin(),rendered.end(),target,
         [](auto sample,const auto& frame){return sample<frame.sample;});
     if (next==rendered.begin()) return {};

@@ -7,6 +7,11 @@ namespace stage {
 int SceneSettings::objectLimit() const {
     return 2 + int(std::lround(std::clamp(sensitivity,0.f,100.f)*.08f));
 }
+int SceneSettings::partLimit(int found) const {
+    const auto value=std::clamp(sensitivity,0.f,100.f);
+    if (value<=50) return 2+int(std::lround(value*.16f));
+    return 10+int(std::ceil((value-50)*.02f*std::max(0,found-10)));
+}
 float SceneSettings::admissionDb() const {
     return -10.f - .32f*std::clamp(sensitivity,0.f,100.f);
 }
@@ -18,7 +23,8 @@ float blendHz(float oldHz, float newHz, float weight) {
 float reflectionShare(const Object& o) {
     return o.reflectedPower / std::max(1e-12f,o.directPower+o.reflectedPower);
 }
-Object smooth(const Object& old, const Object& measured, float a) {
+}
+Object smoothObject(const Object& old, const Object& measured, float a) {
     Object o = measured;
     o.left = std::lerp(old.left,o.left,a);
     o.right = std::lerp(old.right,o.right,a);
@@ -42,7 +48,6 @@ Object smooth(const Object& old, const Object& measured, float a) {
     o.highLoss = std::lerp(old.highLoss,o.highLoss,a);
     o.relativeDb = std::lerp(old.relativeDb,o.relativeDb,a);
     return o;
-}
 }
 
 Frame DisplayScene::advance(const Frame& input, double rate) {
@@ -78,7 +83,7 @@ Frame DisplayScene::advance(const Frame& input, double rate) {
     };
     auto observe = [&](Track& t, const Object& o) {
         auto meter=t.shape.displayMeter;
-        t.shape = smooth(t.shape,o,motion);
+        t.shape = smoothObject(t.shape,o,motion);
         t.shape.displayMeter=meter;
         t.salience = std::lerp(t.salience,prominence(o),level);
         t.lastSeen = now;

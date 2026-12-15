@@ -2,14 +2,24 @@
 #include "Analysis.h"
 
 namespace stage {
+// Keep sustained low notes and resolved harmonic stacks out of the broader
+// percussion profiles that often share their register and stereo position.
+enum class Texture { general, bassNote, mellow, bright };
+Texture textureOf(const Object&);
+
 // A region describes observations across the file. The passage retains a real
 // measured box and sample position, independent of the live track numbering.
 struct SongRegion {
     BandPowers shape{};
     InstrumentScores cues{};
     float pan{}, hz{}, tonal{}, voiced{}, sustain{}, bandwidth{}, movement{}, pulse{}, seconds{};
+    Texture texture{};
+    float meanDb=-120, consistency{};
+    // Short-time energy for comparing whether two bands rise together.
+    std::vector<float> envelope;
     struct Interval { std::int64_t begin,end; };
     std::vector<Interval> rhythmicPassages;
+    std::vector<Interval> phrases;
     Object passage;
     std::int64_t sample{};
 };
