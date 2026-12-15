@@ -33,7 +33,8 @@ jobs:
           lipo "$app/Contents/MacOS/Soundstage" -verify_arch arm64
           codesign --force --deep --sign - "$app"
           codesign --verify --strict --deep "$app"
-          tools/run-mac assets/reference.wav &
+          # Exercise the launcher with only the tools on a stock Mac's PATH.
+          PATH=/usr/bin:/bin:/usr/sbin:/sbin tools/run-mac assets/reference.wav &
           app_pid=$!
           # The launcher execs the GUI after the incremental build completes.
           for attempt in {1..60}; do

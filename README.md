@@ -14,13 +14,15 @@ The solid body spans the middle 80% of the part’s weighted energy by default. 
 
 ## Run on an Apple Silicon Mac
 
-For frequent testing, build from a Git checkout on the Mac where you listen. Install Apple’s command-line developer tools (`xcode-select --install`) and CMake 3.22 or later once. If you use Homebrew, `brew install cmake` supplies CMake. Run the launcher from the repo directory.
+For frequent testing, build from a Git checkout on the Mac where you listen. Install Apple’s command-line developer tools once with `xcode-select --install` if needed. Run the launcher from the repo directory.
 
 ```sh
 ./tools/run-mac
 ```
 
-The first run downloads the pinned JUCE 8.0.6 source, verifies its checksum and builds Soundstage. Later runs reuse the build directory and recompile changed code. Quit Soundstage when you finish testing. To try a build that was pushed to GitHub, use `git pull --ff-only && ./tools/run-mac`. A locally compiled app can launch directly. This workflow works without an Apple Developer membership.
+The launcher uses CMake on your PATH (3.22 or later required). If the command is missing, it downloads Kitware’s CMake 4.5.1 for Mac (93 MB), verifies its SHA-256 checksum and keeps a private copy in `build-tools/` for future runs.
+
+The first run also downloads the pinned JUCE 8.0.6 source, verifies its checksum and builds Soundstage. Later runs reuse the build directory and recompile changed code. Quit Soundstage when you finish testing. To try a build that was pushed to GitHub, use `git pull --ff-only && ./tools/run-mac`. A locally compiled app can launch directly. This workflow works without an Apple Developer membership.
 
 For an existing JUCE 8.0.6 checkout, pass `-DFETCHCONTENT_SOURCE_DIR_JUCE=/path/to/JUCE` when first configuring CMake. To run the test suite locally, use `cmake --build build --config Release --parallel 3` followed by `ctest --test-dir build -C Release --output-on-failure`. [JUCE licence](https://github.com/juce-framework/JUCE/blob/8.0.6/LICENSE.md)
 

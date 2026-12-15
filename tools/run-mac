@@ -7,6 +7,31 @@ if [[ $(uname -s) != Darwin ]]; then
     exit 1
 fi
 
+if ! command -v cmake >/dev/null; then
+    version=4.5.1
+    package="cmake-$version-macos-universal"
+    checksum=e1fb288543e4eb2a410e385ecebc64323bda51f0205782f2b094ccd5d572ca2d
+    bin="$PWD/build-tools/$package/CMake.app/Contents/bin"
+    if [[ ! -x "$bin/cmake" ]]; then
+        echo "Downloading CMake $version for this checkout (93 MB)..."
+        mkdir -p build-tools
+        (
+            staging=$(mktemp -d build-tools/cmake.XXXXXXXX)
+            trap 'rm -rf "$staging"' EXIT
+            archive="$staging/$package.tar.gz"
+            curl --fail --location --show-error --progress-bar --retry 2 \
+                "https://github.com/Kitware/CMake/releases/download/v$version/$package.tar.gz" \
+                --output "$archive"
+            echo "$checksum  $archive" | shasum -a 256 -c -
+            tar -xzf "$archive" -C "$staging"
+            # Publish only a complete, verified package. A concurrent first run
+            # may already have placed the same version in build-tools.
+            mv -n "$staging/$package" build-tools/
+        )
+    fi
+    export PATH="$bin:$PATH"
+fi
+
 if [[ ! -f build/CMakeCache.txt ]]; then
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
 fi
